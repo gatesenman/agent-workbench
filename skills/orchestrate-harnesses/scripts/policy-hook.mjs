@@ -61,7 +61,7 @@ const MUTATING_GIT = new Set(["commit", "push", "tag", "merge", "rebase", "reset
 const APPROVAL_LINE = "Get it first (through the Chief PM when one is registered), then add a line " +
   "`L3 approval: <link to the approval>` to the brief and retry.";
 
-const INHERITED_MODEL ="Built-in agents inherit the Manager's model. Use a tier agent " +
+const INHERITED_MODEL = "Workers cannot inherit the Manager's model. Use a configured Claude tier agent " +
   "(subagent_type: <role>) or pass model explicitly.";
 const INHERITING_AGENT_TYPES = new Set([undefined, null, "general-purpose", "Plan", "Explore", "claude"]);
 const MODEL_OVERRIDE = "model overrides the model in this agent's definition, so a tier agent would run on " +
@@ -663,25 +663,72 @@ function endsWithUserQuestion(text) {
   return /[?？]$/.test(sentence) || /^(?:should I|do you want|let me know whether)\b/i.test(sentence);
 }
 
-function dispatchApproval(file, event, tier) {
+function installedClaudeModel(cwd, named, expected) {
+  if (!expected || !/^[a-z][a-z0-9-]*$/.test(named)) return undefined;
+  const home = resolvePath(os.homedir());
+  const configDir = process.env.CLAUDE_CONFIG_DIR || path.join(home, ".claude");
+  const relativeAgent = path.join("agents", `${named}.md`);
+  let directory = cwd;
+  let definition;
+  while (directory !== path.dirname(directory)) {
+    const local = path.join(directory, ".claude", relativeAgent);
+    if (directory !== home && fs.existsSync(local)) {
+      definition = local;
+      break;
+    }
+    directory = path.dirname(directory);
+  }
+  try {
+    const file = definition ?? path.join(configDir, relativeAgent);
+    const stat = fs.statSync(file);
+    if (!stat.isFile() || stat.size > 64 * 1024) return undefined;
+    const content = fs.readFileSync(file, "utf8");
+    const header = /^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/.exec(content)?.[1];
+    const models = header?.match(/^model:.*$/gm);
+    const literal = models?.length === 1 && /^model:\s*(?:"([^"]+)"|'([^']+)'|(\S+))\s*$/.exec(models[0]);
+    return literal && (literal[1] ?? literal[2] ?? literal[3]) === expected ? expected : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function workerDispatch(file, event, { model, named, providerTier, brief, requiredModel, forceOpus = false, role }) {
+  const explicit = (value) => typeof value === "string" && /^[a-zA-Z0-9][a-zA-Z0-9_./:-]*(?:\[1m\])?$/.test(value) &&
+    !/^(?:default|inherit|auto)(?:\[1m\])?$/i.test(value);
+  const missing = ["deny", requiredModel ?? INHERITED_MODEL, RULE.inheritedModel];
+  if (named == null && !explicit(model)) return missing;
   try {
     if (file === null) throw new Error("missing workers path");
     const bundle = JSON.parse(fs.readFileSync(file, "utf8"));
     const { config, profile, cwd } = selectWorkerProfile(bundle, event);
-    const known = new Set([bundle.base, ...Object.values(bundle.profiles)].flatMap((item) => Object.keys(item.tiers)));
-    if (!known.has(tier) || config.tiers[tier]?.opt_in) return null;
-    for (const level of config.ladder) {
-      if (level.tiers.includes(tier)) {
-        if (level.approval === "required") {
-          return `Worker ${tier} at level ${level.level} needs the user's approval for this task (configured Worker ladder).`;
-        }
-        return null;
-      }
+    if (named != null) {
+      const definition = config.tiers[named];
+      const expected = definition && !definition.provider && (definition.harness === "codex" ? definition.claude_route : definition.model);
+      model = installedClaudeModel(cwd, named, expected);
+      if (!explicit(model)) return missing;
     }
-    return `Worker ${tier} is not in the ladder for profile ${profile || "base"} at ${cwd}; ` +
-      "dispatch it only with the user's approval.";
+    const id = model.replace(/\[1m\]$/, "");
+    const selected = named ?? providerTier ?? Object.keys(config.tiers).find((name) => {
+      const tier = config.tiers[name];
+      const routes = [name, tier.model, tier.claude_route].map((route) => route?.replace(/\[1m\]$/, ""));
+      return !tier.provider && (routes.includes(id) ||
+        (tier.harness === "codex" && id === `codex/${tier.model}`));
+    });
+    const subjects = role && Object.hasOwn(config.tiers, role) && role !== selected ? [role, selected] : [selected];
+    for (const tier of subjects) {
+      const level = config.ladder.find(({ tiers }) => tiers.includes(tier));
+      let approval;
+      if (forceOpus && !named && tier === selected && id === "opus") approval = APPROVAL;
+      else if (tier && config.tiers[tier]?.opt_in) continue;
+      else if (!level) approval = `Worker ${tier ?? model} is not in the ladder for profile ${profile || "base"} at ${cwd}; ` +
+        "dispatch it only with the user's approval.";
+      else if (level.approval === "required") approval = `Worker ${tier} at level ${level.level} needs the user's approval for this task (configured Worker ladder).`;
+      const result = gate(approval, brief);
+      if (result[0]) return result;
+    }
+    return [];
   } catch {
-    return CONFIG_MISSING;
+    return ["deny", CONFIG_MISSING, RULE.workerConfig];
   }
 }
 
@@ -698,8 +745,10 @@ function solEffort({ name, tier }, requested, field, canRewrite) {
 }
 
 function checkDelegation(workers, event, input, { stampRole, requireTier = false, codex, agy }) {
-  const target = dict(input.target);
-  if (!target.model) return { decision: "deny", reason: T3_MODEL, rule: RULE.delegationModel };
+  const target = isDict(input.target) ? input.target : {};
+  if (typeof target.model !== "string" || !target.model.trim()) {
+    return { decision: "deny", reason: T3_MODEL, rule: RULE.delegationModel };
+  }
   const { name, tier, denial } = delegateTier(workers, event, target, requireTier);
   if (denial) return { decision: "deny", reason: denial, rule: denial === CONFIG_MISSING ? RULE.workerConfig : RULE.delegationTier };
   const readOnly = tier?.access === "read-only";
@@ -708,7 +757,9 @@ function checkDelegation(workers, event, input, { stampRole, requireTier = false
   if ((tier?.provider || tier?.isolation || tier?.access) && !isolation.includes(requestedIsolation)) {
     return { decision: "deny", reason: `Worker ${name} does not allow ${requestedIsolation} isolation; use ${isolation.join(" or ")}.`, rule: RULE.delegationIsolation };
   }
-  const [decision, reason, rule] = gate(name && dispatchApproval(workers, event, name), input.task);
+  const [decision, reason, rule] = workerDispatch(workers, event, {
+    model: target.model, providerTier: tier?.provider ? name : undefined, brief: input.task, requiredModel: T3_MODEL,
+  });
   if (decision) return { decision, reason, rule };
   const provider = target.providerInstanceId ?? target.driverKind;
   const update = {};
@@ -816,6 +867,109 @@ function afterCdPrefix(words) {
   return words[0] === "cd" && ["&&", "||"].includes(words[2]) ? words.slice(3) : words;
 }
 
+const CODEX_EXEC_EXPLICIT_MODEL = "Set an explicit Worker model with standalone codex exec -m <model> before the brief.";
+const CODEX_VALUE_FLAGS = new Set(["-c", "--config", "-s", "--sandbox", "-p", "--profile", "-o",
+  "--output-last-message", "--add-dir", "--enable", "--disable", "-a", "--ask-for-approval"]);
+const CODEX_SWITCHES = new Set(["--strict-config", "--skip-git-repo-check", "--ephemeral", "--json"]);
+const CODEX_INFO_FLAGS = new Set(["-h", "--help", "-V", "--version"]);
+
+function withoutTimeout(words) {
+  if (path.basename(words[0] ?? "") !== "timeout") return words;
+  let index = 1;
+  while (words[index]?.startsWith("-")) {
+    const flag = words[index++];
+    if (flag === "--") break;
+    if (["-k", "--kill-after", "-s", "--signal"].includes(flag)) index++;
+    else if (!/^(?:--(?:foreground|preserve-status|verbose)|-v|--(?:kill-after|signal)=.+|-[ks].+)$/.test(flag)) return words;
+  }
+  return /^(?:\d+(?:\.\d*)?|\.\d+)[smhd]?$/.test(words[index] ?? "") ? words.slice(index + 1) : words;
+}
+
+function codexFlags(args) {
+  let model;
+  let cwd;
+  let uncertain = false;
+  let info = false;
+  let index = 0;
+  for (; index < args.length; index++) {
+    const arg = args[index];
+    if (arg === "--" || !arg.startsWith("-") || arg === "-") break;
+    if (arg === "-m" || arg === "--model") model = args[++index] ?? "";
+    else if (arg.startsWith("--model=")) model = arg.slice("--model=".length);
+    else if (arg === "-C" || arg === "--cd") cwd = args[++index] ?? "";
+    else if (arg.startsWith("--cd=") || arg.startsWith("-C=")) cwd = arg.startsWith("--cd=") ? arg.slice(5) : arg.slice(3);
+    else if (CODEX_VALUE_FLAGS.has(arg)) index++;
+    else if (CODEX_INFO_FLAGS.has(arg)) info = true;
+    else if (!CODEX_SWITCHES.has(arg) && !CODEX_VALUE_FLAGS.has(arg.split("=", 1)[0])) uncertain = true;
+  }
+  return { model, cwd, uncertain, info, rest: args.slice(index) };
+}
+
+function readCodexExec(tokens) {
+  const words = tokens.map(({ token }) => token);
+  const cdPrefix = words[0] === "cd" && tokens[2]?.operator;
+  const offset = cdPrefix ? 3 : 0;
+  const [program, ...args] = withoutTimeout(commandWords(words.slice(offset)));
+  const isExec = (word) => word === "exec" || word === "e";
+  if (path.basename(program ?? "") !== "codex") {
+    if (path.basename(program ?? "") === "timeout" && args.some((word) => path.basename(word) === "codex") &&
+        args.some(isExec)) return { uncertain: true };
+    return undefined;
+  }
+  const root = codexFlags(args);
+  if (!isExec(root.rest[0])) {
+    return root.uncertain && args.some(isExec) ? { uncertain: true } : undefined;
+  }
+  const child = codexFlags(root.rest.slice(1));
+  const prompt = child.rest[0] === "--" ? child.rest.slice(1) : child.rest;
+  return { model: child.model ?? root.model, brief: prompt[0], cliCwd: child.cwd ?? root.cwd,
+    shellCwd: cdPrefix ? words[1] : undefined, info: root.info || child.info,
+    uncertain: root.uncertain || child.uncertain || prompt.length > 1 ||
+      (cdPrefix && words[2] !== "&&") || tokens.slice(offset).some(({ operator }) => operator) };
+}
+
+function codexExecDispatch(command, workers, event) {
+  if (!command.includes("codex")) return [];
+  const ambiguous = ["deny", CODEX_EXEC_EXPLICIT_MODEL, RULE.inheritedModel];
+  const source = command.trimStart().replace(/\n+$/, "");
+  const [header, ...body] = source.split("\n");
+  let call;
+  try {
+    const tokens = shlex(header, true, true);
+    const redirect = tokens.findIndex(({ operator, token }) => operator && token === "<<");
+    if (redirect !== -1) {
+      call = readCodexExec(tokens.slice(0, redirect));
+      if (!call) return [];
+      const delimiter = tokens[redirect + 1]?.token;
+      if (tokens.length !== redirect + 2 || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(delimiter ?? "") ||
+          body.indexOf(delimiter) !== body.length - 1 || body.length === 0) return ambiguous;
+    }
+  } catch {
+    // A positional brief can span lines. The standalone lexer below handles it.
+  }
+  if (!call) {
+    try {
+      call = readCodexExec(shlex(source, true, true));
+    } catch {
+      // The executable and subcommand can still be clear before a malformed brief.
+      return /^(?:cd [^\n;&|]+ && )?(?:timeout [^\n;&|]+ )?(?:[^\s;&|]+\/)?codex\b[^\n;&|]*\b(?:exec|e)\b/.test(source)
+        ? ambiguous : [];
+    }
+  }
+  if (!call) return [];
+  if (call.uncertain) return ambiguous;
+  if (call.info) return [];
+  let cwd = event.cwd || process.cwd();
+  for (const directory of [call.shellCwd, call.cliCwd]) {
+    if (directory === undefined) continue;
+    if (!directory || directory === "-" || /[$~*?[\x60]/.test(directory)) return ambiguous;
+    cwd = path.resolve(cwd, directory);
+  }
+  return workerDispatch(workers, { ...event, cwd }, {
+    model: call.model, brief: call.brief, requiredModel: CODEX_EXEC_EXPLICIT_MODEL,
+  });
+}
+
 function isAutomationShellCommand(command) {
   if (/(?:^|[;&|\n]+)\s*(?:sudo\s+)?(?:crontab\b(?!\s+-[lr]\b)|systemctl\s+(?:enable|start|restart|daemon-reload)\b|(?:\S*\/)?systemd-run\b|at\b(?!q\b|rm\b)|nohup\b|daemonize\b|setsid\b)/i.test(command)) return true;
   if (!command.includes("systemd-run")) return false;
@@ -861,10 +1015,9 @@ function hasPrWatchTarget(input) {
 }
 
 // Full-access sessions accept "ask" without showing a prompt, so an approval-gated dispatch is denied
-// until its brief records where the approval came from. Missing configuration still asks.
+// until its brief records where the approval came from.
 function gate(approval, brief) {
   if (!approval) return [undefined, undefined];
-  if (approval === CONFIG_MISSING) return ["ask", approval, RULE.workerConfig];
   if (hasL3Approval(String(brief ?? ""))) return [undefined, undefined];
   return ["deny", `${approval} ${APPROVAL_LINE}`, RULE.dispatchApproval];
 }
@@ -1580,8 +1733,7 @@ async function main() {
     const normalizedTool = typeof tool === "string" ? tool.replaceAll("-", "_") : tool;
     const canonicalTool = codex && typeof normalizedTool === "string"
       ? normalizedTool.replace(/^mcp__t3_code_direct__/, "mcp__t3_code__") : normalizedTool;
-    const isDelegateTask = normalizedTool === "mcp__t3_code__delegate_task" ||
-      (codexManager && canonicalTool === "mcp__t3_code__delegate_task");
+    const isDelegateTask = /^mcp__t3_code(?:_direct)?__delegate_task$/.test(normalizedTool);
     const previewTool = browserToolName(tool);
     const browserWorker = () => (agy ? !agyManager : !codexManager && (host !== "claude" || event.agent_id != null)) ||
       managerState.worker || !managerState.turn || managerState.invalidBrowser || !codexTurnMatches();
@@ -1716,8 +1868,11 @@ async function main() {
       else if (agy) emitPreToolUse("allow");
       return;
     }
+    if (!decision && shellTool && !managerGoalCommand) {
+      [decision, reason, rule] = codexExecDispatch(shellCommand, workers, { ...event, cwd: callCwd });
+    }
     if (!decision && isDelegateTask) {
-      const input = dict(args);
+      const input = isDict(args) ? args : {};
       const result = checkDelegation(workers, event, input, { stampRole: agy || mainLoop, requireTier: agy, codex, agy });
       if (result.decision) ({ decision, reason, rule } = result);
       else if (Object.keys(result).length) {
@@ -1725,29 +1880,26 @@ async function main() {
         return;
       }
     } else if (!decision && tool === "spawn_agent") {
-      const subagentType = dict(args).agent_type;
-      const approval = dispatchApproval(workers, event, subagentType) ?? (args.model === "opus" ? APPROVAL : null);
-      [decision, reason, rule] = gate(approval, args.message);
+      const input = isDict(args) ? args : {};
+      const { model, message, reasoning_effort, agent_type: agentType } = input;
+      [decision, reason, rule] = workerDispatch(workers, event, { model, brief: message, forceOpus: true, role: agentType });
       if (!decision && codex) {
-        const model = args.model ?? (subagentType === "sol" ? subagentType
-          : subagentType == null ? event.model : undefined);
-        if (typeof model === "string") {
-          const match = delegateTier(workers, event, { model }, false);
-          const result = solEffort(match, args.reasoning_effort, "reasoning_effort", true);
-          if (result.decision) ({ decision, reason, rule } = result);
-          else if (result.effort) {
-            emitUpdate({ ...args, reasoning_effort: result.effort });
-            return;
-          }
+        const match = delegateTier(workers, event, { model }, false);
+        const result = solEffort(match, reasoning_effort, "reasoning_effort", true);
+        if (result.decision) ({ decision, reason, rule } = result);
+        else if (result.effort) {
+          emitUpdate({ ...input, reasoning_effort: result.effort });
+          return;
         }
       }
     } else if (!decision && (tool === "Agent" || tool === "Task")) {
-      const subagentType = dict(args).subagent_type;
-      const approval = dispatchApproval(workers, event, subagentType);
-      if (args.model && !INHERITING_AGENT_TYPES.has(subagentType) && subagentType !== "fork") {
+      const { subagent_type: subagentType, model, prompt } = isDict(args) ? args : {};
+      const usesNamed = !INHERITING_AGENT_TYPES.has(subagentType) && subagentType !== "fork";
+      if (model && usesNamed) {
         [decision, reason, rule] = ["deny", MODEL_OVERRIDE, RULE.modelOverride];
-      } else if (approval || args.model === "opus") [decision, reason, rule] = gate(approval ?? APPROVAL, args.prompt);
-      else if (INHERITING_AGENT_TYPES.has(subagentType) && !args.model) [decision, reason, rule] = ["deny", INHERITED_MODEL, RULE.inheritedModel];
+      } else [decision, reason, rule] = workerDispatch(workers, event, {
+        model, named: usesNamed ? subagentType : undefined, brief: prompt, forceOpus: true,
+      });
     } else if (!decision && isShell && !managerGoalCommand) {
       [reason, rule] = classifyBash(shellCommand, agy ? { cwd: dict(args).Cwd ?? event.cwd } : event, mainLoop);
       if (reason) decision = "deny";
