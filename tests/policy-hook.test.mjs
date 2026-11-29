@@ -1906,12 +1906,20 @@ describe("policy hook", () => {
         assert.match(codexShell(direct).permissionDecisionReason, /Workers cannot create automation/);
       }
       for (const command of ["rg 'goal_stale|at_risk'", `rg "alert|at "`, `echo "foo; nohup bar"`,
-        `rg "x|crontab -e"`, "crontab -l", "systemctl --user status foo"]) {
+        `rg "x|crontab -e"`, "crontab -l", "crontab -r", "systemctl --user status foo", 'gh "',
+        "codex exec<<'BRIEF'\nInspect Walker's changes\nBRIEF"] ) {
         assert.equal(codexShell(command), null, command);
       }
       for (const command of ["at now", "echo hi | at now", "nohup sleep 1 &", "crontab -e",
         "systemctl --user enable foo.timer", "sudo systemctl restart foo", "systemd-run --user echo hi",
-        "bash -c 'nohup foo &'", "sudo -n systemctl start foo", "sudo nohup sleep 1", "sudo crontab -e"]) {
+        "bash -c 'nohup foo &'", "sudo -n systemctl start foo", "sudo nohup sleep 1", "sudo crontab -e",
+        "env -i nohup sleep 1", "env -u FOO at now", "command -p at now", "exec nohup foo",
+        "sudo FOO=1 at now", "sudo --user root at now", "sudo -nu root at now", "sudo bash -c 'nohup foo'",
+        "bash -c -- 'nohup foo'", "eval -- 'crontab -e'", "timeout -s KILL 10 at now",
+        "nice --adjustment 19 nohup foo", "cd && nohup foo", "cd -P /tmp && at now",
+        "cd -- /tmp && crontab -e", "{ nohup sleep 1; }", "time at now", "systemctl -H localhost enable foo",
+        "crontab", "crontab -l -e", "daemonize foo", "setsid foo", "AT now", 'echo "$(nohup foo)"',
+        "echo `at now`"]) {
         assert.match(codexShell(command).permissionDecisionReason, /Workers cannot create automation/, command);
       }
       const jobCwd = path.join(directory, "registered-job");
