@@ -51,7 +51,7 @@ describe("policy hook", () => {
 
   function run(payload, { env, args = ["--workers", workers] } = {}) {
     const result = spawnSync(process.execPath, [HOOK, ...args], { input: payload, encoding: "utf8",
-      env: { ...(env ?? process.env), CLAUDE_CONFIG_DIR: path.join(directory, "claude") } });
+      env: { ...(env ?? process.env), CLAUDE_CONFIG_DIR: env?.CLAUDE_CONFIG_DIR ?? path.join(directory, "claude") } });
     assert.equal(result.status, 0, result.stderr);
     assert.equal(result.stderr, "");
     return result;
@@ -186,8 +186,8 @@ describe("policy hook", () => {
     "gh api --method GET repos/o/r",
   ];
 
-  function denialEntries() {
-    const out = path.join(directory, "state", "agent-workbench", "denials");
+  function denialEntries(stateHome = path.join(directory, "state")) {
+    const out = path.join(stateHome, "agent-workbench", "denials");
     const files = fs.readdirSync(out).sort();
     assert.ok(files.every((name) => /^\d{4}-\d{2}-\d{2}\.jsonl$/.test(name)));
     return files.flatMap((name) => fs.readFileSync(path.join(out, name), "utf8").trimEnd().split("\n").map((line) => {
@@ -674,6 +674,113 @@ describe("policy hook", () => {
     ]) assert.equal(call("manager-observation-actions", tool, input), null, tool);
     assert.equal(call("manager-observation-actions", "Edit", { file_path: "/tmp/file" }).permissionDecision, "deny");
     assert.equal(call("manager-observation-actions", "Bash", { command: "touch file" }).permissionDecision, "deny");
+  });
+
+  test("installed skill startup reads do not use the Manager work allowance", () => {
+    const home = path.join(directory, "isolated-home");
+    const claude = path.join(home, ".claude");
+    const codex = path.join(home, ".codex");
+    const agentsSkills = path.join(home, ".agents/skills");
+    const repo = path.join(directory, "repo");
+    fs.mkdirSync(path.join(agentsSkills, "orchestrate-harnesses"), { recursive: true });
+    fs.mkdirSync(path.join(claude, "skills"), { recursive: true });
+    fs.mkdirSync(path.join(codex, "skills", "policy"), { recursive: true });
+    fs.mkdirSync(path.join(repo, "skills/orchestrate-harnesses"), { recursive: true });
+    fs.writeFileSync(path.join(agentsSkills, "orchestrate-harnesses/SKILL.md"), "skill");
+    fs.writeFileSync(path.join(codex, "skills/policy/manager.md"), "policy");
+    fs.writeFileSync(path.join(repo, "skills/orchestrate-harnesses/SKILL.md"), "workspace");
+    fs.writeFileSync(path.join(home, ".agents/secret.txt"), "secret");
+    fs.symlinkSync(path.join(agentsSkills, "orchestrate-harnesses"), path.join(claude, "skills/orchestrate-harnesses"));
+    fs.symlinkSync(path.join(home, ".agents/secret.txt"), path.join(agentsSkills, "escape"));
+    const stateHome = path.join(directory, "startup-state");
+    const env = { HOME: home, CLAUDE_CONFIG_DIR: claude, CODEX_HOME: codex, AGENT_WORKBENCH_STATE_HOME: stateHome };
+    const prompt = (session_id) => invoke(JSON.stringify({
+      hook_event_name: "UserPromptSubmit", session_id, prompt: "Continue.",
+    }), env);
+    const call = (session_id, tool_name, tool_input = {}, cwd = repo) => invoke(JSON.stringify({
+      hook_event_name: "PreToolUse", session_id, tool_name, tool_input, cwd,
+    }), env);
+
+    prompt("startup-exempt");
+    for (let index = 0; index < 7; index++) assert.equal(call("startup-exempt", "Skill", { skill: "orchestrate-harnesses" }), null);
+    for (const file_path of [
+      "~/.agents/skills/orchestrate-harnesses/SKILL.md",
+      "~/.claude/skills/orchestrate-harnesses/SKILL.md",
+      path.join(codex, "skills/policy/manager.md"),
+    ]) assert.equal(call("startup-exempt", "Read", { file_path }), null, file_path);
+    for (let index = 0; index < 5; index++) assert.equal(call("startup-exempt", "Read"), null);
+    assert.equal(call("startup-exempt", "Read").permissionDecision, "deny");
+    assert.equal(denialEntries(stateHome).at(-1).rule, "manager-work-limit");
+
+    for (const [session_id, file_path] of [
+      ["workspace-read", path.join(repo, "skills/orchestrate-harnesses/SKILL.md")],
+      ["traversal-read", "~/.agents/skills/../secret.txt"],
+      ["escape-read", "~/.agents/skills/escape"],
+    ]) {
+      prompt(session_id);
+      for (let index = 0; index < 5; index++) assert.equal(call(session_id, "Read", { file_path }), null);
+      const sixth = call(session_id, "Read", { file_path });
+      assert.equal(sixth.permissionDecision, "deny", session_id);
+      assert.equal(denialEntries(stateHome).at(-1).rule, "manager-work-limit");
+    }
+
+    const assertCounted = (session_id, file_path, extraEnv = {}, extras = {}) => {
+      prompt(session_id);
+      const read = () => invoke(JSON.stringify({ hook_event_name: "PreToolUse", session_id, tool_name: "Read",
+        tool_input: { file_path, ...extras }, cwd: repo }), { ...env, ...extraEnv });
+      for (let index = 0; index < 5; index++) assert.equal(read(), null);
+      const sixth = read();
+      assert.equal(sixth.permissionDecision, "deny", session_id);
+      assert.equal(denialEntries(stateHome).at(-1).rule, "manager-work-limit");
+    };
+    assertCounted("root-directory-read", agentsSkills);
+    for (const [label, file_path] of [["nul-path", `${agentsSkills}/x\0y`], ["non-string-path", 42], ["whitespace-path", "   "]]) {
+      assertCounted(label, file_path);
+    }
+    for (const [label, value, file_path] of [
+      ["relative-dot", ".", path.join(home, "skills/policy.md")],
+      ["relative-parent", "..", path.join(path.dirname(home), "skills/policy.md")],
+      ["blank", "   ", path.join(home, "   ", "skills/policy.md")],
+    ]) {
+      assertCounted(`bad-claude-config-${label}`, file_path, { ...env, CLAUDE_CONFIG_DIR: value });
+      assertCounted(`bad-codex-home-${label}`, file_path, { ...env, CODEX_HOME: value });
+    }
+    for (const [label, value] of [
+      ["dollar", "$HOME/.agents/skills/orchestrate-harnesses/SKILL.md"],
+      ["braced", "${HOME}/.agents/skills/orchestrate-harnesses/SKILL.md"],
+    ]) assertCounted(`literal-home-${label}`, value);
+
+    for (const [label, value] of [["relative-dot", "."], ["relative-parent", ".."], ["blank", "   "]]) {
+      const claudeSession = `fallback-claude-${label}`;
+      prompt(claudeSession);
+      for (let index = 0; index < 7; index++) assert.equal(invoke(JSON.stringify({
+        hook_event_name: "PreToolUse", session_id: claudeSession, tool_name: "Read",
+        tool_input: { file_path: "~/.claude/skills/orchestrate-harnesses/SKILL.md" }, cwd: repo,
+      }), { ...env, CLAUDE_CONFIG_DIR: value }), null);
+
+      const codexSession = `fallback-codex-${label}`;
+      prompt(codexSession);
+      for (let index = 0; index < 7; index++) assert.equal(invoke(JSON.stringify({
+        hook_event_name: "PreToolUse", session_id: codexSession, tool_name: "Read",
+        tool_input: { file_path: "~/.codex/skills/policy/manager.md" }, cwd: repo,
+      }), { ...env, CODEX_HOME: value }), null);
+    }
+    assertCounted("spoofed-read-cwd", "orchestrate-harnesses/SKILL.md", env, {
+      workdir: agentsSkills, Cwd: agentsSkills,
+    });
+
+    prompt("loop-skill");
+    for (let index = 0; index < 7; index++) assert.equal(call("loop-skill", "Skill", { skill: "loop" }), null);
+    invoke(JSON.stringify({ hook_event_name: "UserPromptSubmit", session_id: "worker-loop-skill",
+      prompt: "Manager work approval: https://example.test/approval\nRole: Worker\nCheck status." }), env);
+    const workerLoop = invoke(JSON.stringify({ hook_event_name: "PreToolUse", session_id: "worker-loop-skill",
+      tool_name: "Skill", tool_input: { skill: "loop" } }), env);
+    assert.equal(workerLoop.permissionDecision, "deny");
+    assert.equal(denialEntries(stateHome).at(-1).rule, "worker-automation");
+    prompt("ssh-write-check");
+    const ssh = call("ssh-write-check", "Bash", { command: 'ssh host "grep foo bar"' });
+    assert.equal(ssh.permissionDecision, "deny");
+    assert.equal(denialEntries(stateHome).at(-1).rule, "manager-shell-write");
   });
 
   test("Manager Bash denials keep the full gate reason", () => {
@@ -1655,6 +1762,32 @@ describe("policy hook", () => {
       }
       fs.unlinkSync(enrolment);
       assert.equal(antigravity(launch, env).decision, "deny");
+    });
+
+    test("Antigravity Manager installed skill reads are exempt from the work allowance", () => {
+      const home = path.join(directory, "agy-home");
+      const skill = path.join(home, ".agents/skills/policy/SKILL.md");
+      const outside = path.join(directory, "outside-policy.md");
+      fs.mkdirSync(path.dirname(skill), { recursive: true });
+      fs.writeFileSync(skill, "skill");
+      fs.writeFileSync(outside, "outside");
+      const scopedEnv = { ...env, HOME: home, CLAUDE_CONFIG_DIR: path.join(home, ".claude"), CODEX_HOME: path.join(home, ".codex") };
+      const read = (Path) => antigravity({ name: "read_file", args: { Path } }, scopedEnv, { lastUserInput: "Inspect installed policy." });
+      for (let index = 0; index < 7; index++) assert.equal(read(skill)?.decision, "allow");
+      const escaped = path.join(home, ".agents/secret.md");
+      fs.writeFileSync(escaped, "secret");
+      fs.symlinkSync(escaped, path.join(home, ".agents/skills/escape"));
+      for (const [label, Path] of [
+        ["outside", outside], ["traversal", `${home}/.agents/skills/../secret.md`],
+        ["symlink", path.join(home, ".agents/skills/escape")], ["root", path.join(home, ".agents/skills")],
+        ["relative-tilde", "~/.agents/skills/policy/SKILL.md"],
+      ]) {
+        const scenarioRead = (target) => antigravity({ name: "read_file", args: { Path: target } }, scopedEnv,
+          { lastUserInput: `Inspect ${label}.` });
+        for (let index = 0; index < 5; index++) assert.equal(scenarioRead(Path)?.decision, "allow", `${label} #${index + 1}`);
+        assert.equal(scenarioRead(Path).decision, "deny", label);
+        assert.equal(denialEntries().at(-1).rule, "manager-work-limit", label);
+      }
     });
 
     test("unenrolled top-level threads report the enrolment hint and an unknown role", () => {
