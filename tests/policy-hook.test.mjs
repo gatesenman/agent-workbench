@@ -1905,6 +1905,15 @@ describe("policy hook", () => {
         assert.match(shell(direct, writer).reason, /Workers cannot create automation/);
         assert.match(codexShell(direct).permissionDecisionReason, /Workers cannot create automation/);
       }
+      for (const command of ["rg 'goal_stale|at_risk'", `rg "alert|at "`, `echo "foo; nohup bar"`,
+        `rg "x|crontab -e"`, "crontab -l", "systemctl --user status foo"]) {
+        assert.equal(codexShell(command), null, command);
+      }
+      for (const command of ["at now", "echo hi | at now", "nohup sleep 1 &", "crontab -e",
+        "systemctl --user enable foo.timer", "sudo systemctl restart foo", "systemd-run --user echo hi",
+        "bash -c 'nohup foo &'", "sudo -n systemctl start foo", "sudo nohup sleep 1", "sudo crontab -e"]) {
+        assert.match(codexShell(command).permissionDecisionReason, /Workers cannot create automation/, command);
+      }
       const jobCwd = path.join(directory, "registered-job");
       bundle.base.policy.one_shot_jobs[0].cwd = jobCwd;
       bundle.select = [{ path: jobCwd, profile: "restricted" }];

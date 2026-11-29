@@ -977,13 +977,53 @@ function codexExecDispatch(command, workers, event) {
 }
 
 function isAutomationShellCommand(command) {
-  if (/(?:^|[;&|\n]+)\s*(?:sudo\s+)?(?:crontab\b(?!\s+-[lr]\b)|systemctl\s+(?:enable|start|restart|daemon-reload)\b|(?:\S*\/)?systemd-run\b|at\b(?!q\b|rm\b)|nohup\b|daemonize\b|setsid\b)/i.test(command)) return true;
-  if (!command.includes("systemd-run")) return false;
   try {
     return shellCommands(command).some((words) => {
       const statement = afterCdPrefix(words);
-      const [program] = commandWords(statement);
-      if (path.basename(program ?? "") === "systemd-run") return true;
+      let argv = commandWords(statement);
+      while (argv.length) {
+        let name = path.basename(argv[0] ?? "").toLowerCase();
+        if (name === "sudo") {
+          let index = 1;
+          while (argv[index]?.startsWith("-") && argv[index] !== "--") {
+            const option = argv[index++];
+            if (["-u", "-g", "-h", "-p", "-C", "-r"].includes(option)) index++;
+          }
+          argv = argv.slice(argv[index] === "--" ? index + 1 : index);
+          continue;
+        }
+        if (name === "env") {
+          let index = 1;
+          while (argv[index] && (argv[index].startsWith("-") || ASSIGNMENT.test(argv[index]))) index++;
+          argv = argv.slice(index);
+          continue;
+        }
+        if (["nice", "ionice"].includes(name)) {
+          let index = 1;
+          while (argv[index]?.startsWith("-")) {
+            const option = argv[index++];
+            if (["-n", "-c", "-t", "-p", "-P"].includes(option)) index++;
+          }
+          argv = argv.slice(index);
+          continue;
+        }
+        if (name === "timeout") {
+          let index = 1;
+          while (argv[index]?.startsWith("-")) {
+            const option = argv[index++];
+            if (["-k", "--kill-after"].includes(option)) index++;
+          }
+          argv = argv.slice(index + 1);
+          continue;
+        }
+        if (["systemd-run", "nohup", "daemonize", "setsid", "at"].includes(name)) return true;
+        if (name === "crontab" && !(argv.length === 2 && ["-l", "-r"].includes(argv[1]))) return true;
+        if (name === "systemctl") {
+          const subcommand = argv.slice(1).find((arg) => !arg.startsWith("-"));
+          if (["enable", "start", "restart", "daemon-reload"].includes(subcommand)) return true;
+        }
+        break;
+      }
       const body = literalShellBody(statement);
       return Boolean(body && isAutomationShellCommand(body));
     });
