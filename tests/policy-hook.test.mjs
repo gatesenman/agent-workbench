@@ -190,10 +190,11 @@ describe("policy hook", () => {
   const BOT_URL = "https://example.test/org/project/settings";
   const APPROVED = "Manager work approval: https://example.test/approval";
   const BROWSER_TASK = `Browser task: ${BOT} https://example.test/task`;
+  const withoutCodexMcp = "--ignore-user-config --disable apps --disable plugins --disable skill_mcp_dependency_install";
   const readOnlyCodexCommands = [
-    "codex exec -m gpt-6-luna -s read-only 'Review > and git push in the patch.'",
-    "cd . && timeout 60 codex exec -C . --model=gpt-6.2-sol --sandbox=read-only -c model_reasoning_effort=medium 'Review.'",
-    "codex exec -m gpt-6-luna -s=read-only - <<'BRIEF'\nrm sample; git push > example\n\$(literal)\nBRIEF\n",
+    `codex exec -m gpt-6-luna -s read-only ${withoutCodexMcp} 'Review > and git push in the patch.'`,
+    `cd . && timeout 60 /usr/local/bin/codex exec -C . --model=gpt-6.2-sol --sandbox=read-only ${withoutCodexMcp} -c model_reasoning_effort=medium 'Review.'`,
+    `codex exec -m gpt-6-luna -s=read-only ${withoutCodexMcp} - <<'BRIEF'\nrm sample; git push > example\n$(literal)\nBRIEF\n`,
   ];
 
   function configureBrowser(extra = "") {
@@ -1690,7 +1691,9 @@ describe("policy hook", () => {
   test("codex exec denies danger-full-access and enforces the configured Sol effort", () => {
     const shell = (command) => invoke(JSON.stringify({ tool_name: "Bash", tool_input: { command } }));
     for (const sandbox of ["-s danger-full-access", "-s=danger-full-access", "--sandbox danger-full-access",
-      "--sandbox=danger-full-access", "-s danger-full-access -s read-only"]) {
+      "--sandbox=danger-full-access", "-s danger-full-access -s read-only", "-c sandbox_mode=danger-full-access",
+      `'--config=sandbox_mode="danger-full-access"'`, `--config "sandbox.mode='danger-full-access'"`,
+      "--dangerously-bypass-approvals-and-sandbox"]) {
       const command = `codex exec -m gpt-6-luna ${sandbox} 'Review.'`;
       assert.match(shell(command).permissionDecisionReason, /cannot use danger-full-access/, command);
     }
@@ -1702,11 +1705,11 @@ describe("policy hook", () => {
     assert.equal(shell("codex --config 'model_reasoning_effort=\"high\"' exec -m gpt-6.2-sol -s read-only 'Review.'"), null);
   });
 
-  test("Claude Managers can dispatch read-only Codex Workers after using their work allowance", () => {
-    const call = (command) => browserCall("manager-codex-review", "Bash", { command });
-    for (let i = 0; i < 5; i++) assert.equal(call("git status"), null);
+  test("Claude Manager read-only Codex dispatches count toward the work limit", () => {
+    const call = (command) => browserCall("manager-codex-review", "Bash", { command }, { cwd: directory });
     for (const command of readOnlyCodexCommands) assert.equal(call(command), null, command);
-    assert.match(call("git status").permissionDecisionReason, /sixth counted work call/);
+    for (let i = 0; i < 2; i++) assert.equal(call("git status"), null);
+    assert.match(call(readOnlyCodexCommands[0]).permissionDecisionReason, /sixth counted work call/);
   });
 
   test("codex exec resolves the Worker ladder from the declared working directory", () => {
@@ -2320,15 +2323,26 @@ describe("policy hook", () => {
       assert.equal(result.decision, "deny");
       assert.match(result.reason, readOnlyDenial);
       assert.deepEqual(run("git status"), { decision: "allow" });
-      assert.match(run(readOnlyCodexCommands[2]).reason, readOnlyDenial);
     });
 
-    test("Antigravity Managers can dispatch read-only Codex Workers after using their work allowance", () => {
+    test("read-only Antigravity Workers retain the v0.2.55 shell and Codex dispatch checks", () => {
+      const readOnly = { ...env, T3CODE_THREAD_ID: child };
+      const run = (CommandLine) => antigravity({ name: "run_command", args: { CommandLine } }, readOnly);
+      assert.deepEqual(run("git status"), { decision: "allow" });
+      assert.deepEqual(run("codex exec -m gpt-6.2-sol -s read-only 'Review.'"), { decision: "allow" });
+      assert.deepEqual(run("codex exec -m gpt-6.2-sol -s read-only -c model_reasoning_effort=low 'Review.'"), { decision: "allow" });
+      assert.deepEqual(run("codex exec -m gpt-6-luna -c sandbox_mode=danger-full-access 'Review.'"), { decision: "allow" });
+      assert.match(run("git status > report").reason, readOnlyDenial);
+      assert.match(run(readOnlyCodexCommands[2]).reason, readOnlyDenial);
+      assert.match(run("codex exec 'Review.'").reason, /Set an explicit Worker model/);
+    });
+
+    test("Antigravity Manager read-only Codex dispatches count toward the work limit", () => {
       const prompt = { lastUserInput: "Review the change." };
-      const run = (CommandLine) => antigravity({ name: "run_command", args: { CommandLine } }, env, prompt);
-      for (let i = 0; i < 5; i++) assert.deepEqual(run("git status"), { decision: "allow" });
+      const run = (CommandLine) => antigravity({ name: "run_command", args: { CommandLine } }, env, { ...prompt, cwd: directory });
       for (const command of readOnlyCodexCommands) assert.deepEqual(run(command), { decision: "allow" }, command);
-      assert.match(run("git status").reason, /sixth counted work call/);
+      for (let i = 0; i < 2; i++) assert.deepEqual(run("git status"), { decision: "allow" });
+      assert.match(run(readOnlyCodexCommands[0]).reason, /sixth counted work call/);
     });
 
     test("T3-delegated Claude and Codex sessions can resolve tier without native subagent fields", () => {
@@ -3023,29 +3037,37 @@ describe("policy hook", () => {
       enrol("manager");
       prompt("manager");
       const run = (command) => tool("manager", "exec_command", { command, workdir: directory });
-      for (let i = 0; i < 5; i++) assert.equal(run("pwd"), null);
       for (const command of readOnlyCodexCommands) assert.equal(run(command), null, command);
-      assert.match(run("pwd").permissionDecisionReason, /sixth counted work call/);
+      for (let i = 0; i < 2; i++) assert.equal(run("pwd"), null);
+      assert.match(run(readOnlyCodexCommands[0]).permissionDecisionReason, /sixth counted work call/);
 
-      const base = "codex exec -m gpt-6-luna -s read-only";
+      const base = `codex exec -m gpt-6-luna -s read-only ${withoutCodexMcp}`;
+      for (const flags of ["--sandbox=danger-full-access", "-c sandbox_mode=danger-full-access",
+        `'--config=sandbox_mode="danger-full-access"'`, "--dangerously-bypass-approvals-and-sandbox"]) {
+        assert.match(run(`codex exec -m gpt-6-luna ${flags} 'Review.'`).permissionDecisionReason, /cannot use danger-full-access/);
+      }
       for (const command of [
         "codex exec -m gpt-6-luna 'Review.'",
-        "codex exec -s read-only 'Review.'",
-        "codex exec -m gpt-6-luna -s workspace-write 'Review.'",
-        "codex exec -m gpt-6-luna --sandbox=danger-full-access 'Review.'",
-        "codex exec -m gpt-6.2-sol -s read-only -c model_reasoning_effort=low 'Review.'",
+        "codex exec -m gpt-6-luna -s read-only 'Review.'",
+        "codex exec -m gpt-6-luna -s read-only --ignore-user-config 'Review.'",
+        `codex exec -s read-only ${withoutCodexMcp} 'Review.'`,
+        `codex exec -m gpt-6-luna -s workspace-write ${withoutCodexMcp} 'Review.'`,
+        `codex exec -m gpt-6.2-sol -s read-only ${withoutCodexMcp} -c model_reasoning_effort=low 'Review.'`,
         `${base} - <<BRIEF\n$(printf prompt)\nBRIEF`,
         `${base} - <<BRIEF\nReview.\nBRIEF`,
         `${base} 'Review.' && pwd`,
         `${base} 'Review.' > output`,
         `${base} -o output 'Review.'`,
+        `${base} -c approval_policy=never 'Review.'`,
         `${base} -c sandbox_mode=workspace-write 'Review.'`,
         `${base} --unknown 'Review.'`,
         `${base} "$(pwd)"`,
         `${base} "$PROMPT"`,
         `${base} *`,
         `${base} --help`,
-        "./codex exec -m gpt-6-luna -s read-only 'Review.'",
+        `./${base} 'Review.'`,
+        `/tmp/${base} 'Review.'`,
+        `./timeout 60 ${base} 'Review.'`,
       ]) assert.match(run(command).permissionDecisionReason, /Manager work approval/, command);
     });
 
