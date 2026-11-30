@@ -251,7 +251,7 @@ const WORDCHARS = new Set(
   "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_" +
   "ßàáâãäåæçèéêëìíîïðñòóôõöøùúûüýþÿÀÁÂÃÄÅÆÇÈÉÊËÌÍÎÏÐÑÒÓÔÕÖØÙÚÛÜÝÞ" + "~-./*?=");
 
-function shlex(text, whitespaceSplit, redirects = false) {
+function shlex(text, whitespaceSplit, redirects = false, withMetadata = redirects) {
   const punctuation = redirects ? PUNCTUATION + "<>" : PUNCTUATION;
   const chars = Array.from(text);
   const pushback = [];
@@ -354,10 +354,6 @@ function shlex(text, whitespaceSplit, redirects = false) {
         if (WHITESPACE.includes(next)) {
           state = " ";
           if (token || quoted) break;
-        } else if (next === "#") {
-          skipLine();
-          state = " ";
-          if (token || quoted) break;
         } else if (state === "c") {
           if (punctuation.includes(next)) token += next;
           else {
@@ -379,7 +375,7 @@ function shlex(text, whitespaceSplit, redirects = false) {
       }
     }
     if (eof && !token && !quoted) return tokens;
-    tokens.push(redirects ? { token, operator, leadingTilde, escaped, substitutionRedirect } : token);
+    tokens.push(withMetadata ? { token, operator, quoted, leadingTilde, escaped, substitutionRedirect } : token);
     if (eof) return tokens;
   }
 }
@@ -449,27 +445,17 @@ function pollsGithub(command) {
 
 function shellCommands(command) {
   if (typeof command !== "string") throw new TypeError("command must be a string");
-  const raw = [];
-  for (const token of shlex(command, true)) {
-    if (token && punctuationOnly(token)) raw.push(...token);
-    else raw.push(token);
-  }
-  const tokens = [];
-  for (let index = 0; index < raw.length;) {
-    if (raw[index] === "&" && raw[index + 1] === "&") {
-      tokens.push("&&");
-      index += 2;
-    } else if (raw[index] === "|" && raw[index + 1] === "|") {
-      tokens.push("||");
-      index += 2;
-    } else tokens.push(raw[index++]);
-  }
-  const separators = new Set([";", "|", "&", "&&", "||", "(", ")", "\n", "do", "then", "!", "while", "until"]);
+  const tokens = shlex(command, true, false, true).flatMap((word) => word.operator
+    ? word.token.match(/&&|\|\||./gs).map((token) => ({ token, operator: true }))
+    : [word]);
+  const controlWords = new Set(["if", "then", "elif", "else", "fi", "while", "until", "do", "done", "!"]);
   const commands = [];
   let current = [];
   let cdPrefix = null;
-  for (const token of tokens) {
-    if (separators.has(token)) {
+  for (const { token, operator, quoted, escaped } of tokens) {
+    // Reserved words only have shell meaning in command position and when unquoted.
+    if (!current.length && !quoted && !escaped && controlWords.has(token)) continue;
+    if (operator) {
       if ((token === "&&" || token === "||") && current.length && current[0] === "cd") {
         cdPrefix = [...current, token];
         current = [];
@@ -1468,21 +1454,65 @@ function shellWritesJobPath(command, cwd, isProtected) {
   }
 }
 
-function readOnlyGithubApi(args) {
-  let method;
-  let hasFields = false;
-  for (let index = 0; index < args.length && args[index] !== "--"; index++) {
-    const word = args[index];
-    if (word === "-X" || word === "--method") method = args[++index] ?? "";
-    else if (word.startsWith("--method=")) method = word.slice(9);
-    else if (word.startsWith("-X") && word.length > 2) method = word.slice(2).replace(/^=/, "");
-    else if (/^(?:--(?:raw-)?field|-[fF])$/.test(word)) { hasFields = true; index++; }
-    else if (/^(?:--(?:raw-)?field=|-[fF])/.test(word)) hasFields = true;
-    else if (word === "--input" || word.startsWith("--input=")) return false;
-    else if (/^(?:--(?:header|cache|hostname|jq|template)|-[Hqt])$/.test(word)) index++;
-    else if (/^-[i]+[XfF]/.test(word)) return false;
+const GITHUB_API_READ_FLAGS = new Set(["--paginate", "--slurp", "--include", "-i", "--silent"]);
+const GITHUB_API_ACCEPT_TYPES = new Set([
+  "application/vnd.github+json",
+  "application/vnd.github.raw+json",
+  "application/vnd.github.v3+json",
+  "application/vnd.github.diff",
+  "application/vnd.github.patch",
+  "application/json",
+]);
+
+function readOnlyGithubApiHeader(header) {
+  const match = /^([A-Za-z-]+): ?(\S+)$/.exec(header);
+  if (!match) return false;
+  const [, name, value] = match;
+  switch (name.toLowerCase()) {
+    case "accept": return GITHUB_API_ACCEPT_TYPES.has(value);
+    case "x-github-api-version": return /^\d{4}-\d{2}-\d{2}$/.test(value);
+    default: return false;
   }
-  return method === undefined ? !hasFields : method === "GET";
+}
+
+function readOnlyGithubApi(args) {
+  if (args.includes("--")) return false;
+  let hasPath = false;
+  for (let index = 0; index < args.length; index++) {
+    const word = args[index];
+    if (!word.startsWith("-")) {
+      if (hasPath || !/^\/?[A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)*$/.test(word) ||
+          word.split("/").some((segment) => segment === "." || segment === "..")) return false;
+      hasPath = true;
+      continue;
+    }
+    if (GITHUB_API_READ_FLAGS.has(word)) continue;
+
+    // Only long options may use the --flag=value form.
+    const equals = word.startsWith("--") ? word.indexOf("=") : -1;
+    const flag = equals === -1 ? word : word.slice(0, equals);
+    const value = equals === -1 ? args[++index] : word.slice(equals + 1);
+    if (!value || value.startsWith("-")) return false;
+    switch (flag) {
+      case "-X": case "--method":
+        if (value !== "GET") return false;
+        break;
+      case "--jq": case "-q": case "--template": case "-t":
+        break;
+      case "--hostname":
+        if (!/^[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?$/.test(value)) return false;
+        break;
+      case "--cache":
+        if (!/^(?:[0-9]+(?:ns|us|ms|s|m|h))+$/.test(value)) return false;
+        break;
+      case "-H": case "--header":
+        if (!readOnlyGithubApiHeader(value)) return false;
+        break;
+      default:
+        return false;
+    }
+  }
+  return hasPath;
 }
 
 function isOneShotGithubRead(command) {
@@ -1535,8 +1565,7 @@ function mutatingBash(command, allowMemoryRedirect = false) {
         (program === "sed" && words.some((word) => word === "-i" || word.startsWith("-i"))) ||
         (["npm", "pnpm", "yarn"].includes(program) && ["install", "publish"].includes(operation)) ||
         (program === "pip" && operation === "install") ||
-        (program === "gh" && ((operation === "api" && !readOnlyGithubApi(args)) ||
-          (operation === "run" && args[0] === "download"))) ||
+        (program === "gh" && (operation === "api" || (operation === "run" && args[0] === "download"))) ||
         (program === "ssh" && words.length > 2)) return true;
   }
   return false;
@@ -1774,8 +1803,9 @@ async function main() {
     }
     const standaloneProgram = isShell ? STANDALONE_SHELL.exec(shellCommand)?.[1] : undefined;
     const managerGoalCommand = mainLoop && !workerContext && standaloneProgram === "ostrom-goal";
-    if (codexManager && isShell && !managerState.worker && !workApproved() && !managerGoalCommand &&
-        !isOneShotGithubRead(shellCommand) && !isReadOnlyWorkbenchCommand(shellCommand) && !LOCAL_READS.has(standaloneProgram)) {
+    const managerGithubRead = mainLoop && !workerContext && isShell && isOneShotGithubRead(shellCommand);
+    if (codexManager && isShell && !managerState.worker && !workApproved() && !managerGoalCommand && !managerGithubRead &&
+        !isReadOnlyWorkbenchCommand(shellCommand) && !LOCAL_READS.has(standaloneProgram)) {
       const [shellReason, shellRule] = classifyBash(shellCommand, event, false);
       if (shellReason) emitPreToolUse("deny", shellReason, shellRule);
       else emitPreToolUse("deny", "Enrolled Codex Managers need `Manager work approval: <link>` at the start " +
@@ -1941,7 +1971,7 @@ async function main() {
         reason = managerGateReason(agyStateWrite ? tool : `${tool} to ${filePath || "a file"}`, stateFile);
       }
     }
-    if (enforceManager && !decision && isShell && shellWrite && !managerGoalCommand &&
+    if (enforceManager && !decision && isShell && shellWrite && !managerGoalCommand && !managerGithubRead &&
         (host !== "claude" || mutatingBash(shellCommand, true))) {
       decision = "deny";
       rule = RULE.managerShellWrite;
