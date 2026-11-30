@@ -301,8 +301,9 @@ describe("policy hook", () => {
     "repos/../rate_limit",
   ].map((args) => `gh api ${args}`);
   const readOnlyTask = "Role: Worker\nThis Worker is read-only: no file writes or edits (including write_file and edit_file), commits, pushes, PRs, or other state changes. " +
-    "Do not use heredocs, python3 or node scripts, git fetch, or shell redirections. " +
-    "Use native read tools or simple read-only commands. Return drafted text or reports in your reply without writing them to disk.\nReview this change.";
+    "Use native read tools or a single literal shell command: cat, grep, head, ls, pwd, tail, wc, or " +
+    "git --no-pager <diff|log|show|status|rev-parse|ls-files> (diff, log, and show require --no-ext-diff). " +
+    "Return drafted text or reports in your reply.\nReview this change.";
 
   function denialEntries(stateHome = path.join(directory, "state")) {
     const out = path.join(stateHome, "agent-workbench", "denials");
@@ -317,7 +318,9 @@ describe("policy hook", () => {
   }
 
   const readOnlyDenial = /Read-only Workers cannot edit files/;
-  const shellReads = ["git status --short", "git show HEAD", "git log -1", "cat notes.md", "grep text notes.md", "gh pr view 1"];
+  const shellReads = ["git --no-pager status --short", "git --no-pager show --no-ext-diff HEAD",
+    "git --no-pager log --no-ext-diff -n 1", "cat notes.md", "grep -e text notes.md"];
+  const unsupportedShellReads = ["git status --short", "git --no-pager show HEAD", "grep text notes.md", "gh pr view 1"];
   const shellWrites = ["touch notes.md", "git commit -m change", "echo change > notes.md"];
   const goalCommand = `ostrom-goal set lane --statement 'Use ; && | $(literal) as text' --plan '{\n  "goal":"read"\n}'`;
   const compoundGoalCommands = ["ostrom-goal complete lane; pwd", "ostrom-goal complete lane && pwd",
@@ -340,6 +343,7 @@ describe("policy hook", () => {
     }
     for (const command of shellReads) assert.equal(call("Bash", { command }, "fast"), null, command);
     for (const command of [
+      ...unsupportedShellReads,
       ...githubApiReads,
       ...rejectedGithubApiCommands,
       "if gh api repos/o/r; then gh api rate_limit; fi",
@@ -2262,7 +2266,9 @@ describe("policy hook", () => {
         }
       }
       const shell = (command) => ({ name: "run_command", args: { CommandLine: command } });
-      for (const command of shellWrites) assert.match(workerCall(child, shell(command)).reason, readOnlyDenial);
+      for (const command of [...shellWrites, ...unsupportedShellReads]) {
+        assert.match(workerCall(child, shell(command)).reason, readOnlyDenial, command);
+      }
       for (const command of shellReads) assert.deepEqual(workerCall(child, shell(command)), { decision: "allow" }, command);
       assert.deepEqual(workerCall(writer, shell(shellWrites[0])), { decision: "allow" });
     });
@@ -2273,7 +2279,7 @@ describe("policy hook", () => {
       const result = run("cat > f <<EOF\nit's\nEOF");
       assert.equal(result.decision, "deny");
       assert.match(result.reason, readOnlyDenial);
-      assert.deepEqual(run("git status"), { decision: "allow" });
+      assert.deepEqual(run("git --no-pager status"), { decision: "allow" });
     });
 
     test("T3-delegated Claude and Codex sessions can resolve tier without native subagent fields", () => {
@@ -2295,7 +2301,7 @@ describe("policy hook", () => {
       const state = path.join(directory, "state/agent-workbench/manager-turns");
       const worker = { ...env, T3CODE_THREAD_ID: child };
       assert.equal(fs.existsSync(state), false);
-      assert.deepEqual(antigravity({ name: "run_command", args: { CommandLine: "git status --short" } }, worker), {
+      assert.deepEqual(antigravity({ name: "run_command", args: { CommandLine: "git --no-pager status --short" } }, worker), {
         decision: "allow",
       });
       assert.equal(fs.existsSync(state), false);
@@ -2520,21 +2526,21 @@ describe("policy hook", () => {
     }, t3Env("denial-antigravity-command"), { cwd: path.join(directory, "Workspace Checkout") });
     assert.equal(result.decision, "deny");
     assert.deepEqual(denialEntries(), [{
-      host: "antigravity", tool: "run_command", rule: "github-polling", role: "unknown", model: null, lane: "workspace-checkout",
+      host: "antigravity", tool: "run_command", rule: "read-only-worker", role: "unknown", model: null, lane: "workspace-checkout",
     }]);
   });
 
-  test("Antigravity PreToolUse adapter shares Bash classification without role metadata", () => {
+  test("Antigravity PreToolUse adapter applies the allowlist without role metadata", () => {
     assert.ok(fs.statSync(HOOK).mode & 0o111, "the configured hook entry point must be executable");
-    assert.deepEqual(antigravity({ name: "run_command", args: { CommandLine: "gh run watch 123" } }), {
-      decision: "deny", reason: "Blocking GitHub waits are disabled. Use watch_pull_request for waiting and single-call reads for status or logs (see orchestrate-harnesses' GitHub API budget section).",
-    });
-    assert.deepEqual(antigravity({ name: "run_command", args: { CommandLine: "git status --short" } }), { decision: "allow" });
-    assert.deepEqual(antigravity({ name: "run_command", args: { CommandLine: "gh run watch --help" } }), {
-      decision: "deny", reason: "Blocking GitHub waits are disabled. Use watch_pull_request for waiting and single-call reads for status or logs (see orchestrate-harnesses' GitHub API budget section).",
-    });
-    for (const toolCall of [undefined, {}, { name: "other_tool", args: { CommandLine: "gh run watch 123" } },
-      { name: "run_command", args: {} }, { name: "run_command", args: { CommandLine: 42 } }]) {
+    for (const args of [{ CommandLine: "gh run watch 123" }, { CommandLine: "gh run watch --help" },
+      { CommandLine: 42 }, {}]) {
+      const result = antigravity({ name: "run_command", args });
+      assert.equal(result.decision, "deny");
+      assert.match(result.reason, readOnlyDenial);
+    }
+    assert.deepEqual(antigravity({ name: "run_command", args: { CommandLine: "git --no-pager status --short" } }),
+      { decision: "allow" });
+    for (const toolCall of [undefined, {}, { name: "other_tool", args: { CommandLine: "gh run watch 123" } }]) {
       assert.deepEqual(antigravity(toolCall), { decision: "allow" });
     }
   });
@@ -2716,6 +2722,9 @@ describe("policy hook", () => {
         for (const command of shellWrites) {
           assert.match(shell(command).permissionDecisionReason, readOnlyDenial);
           assert.equal(shell(command, { ...reader, agent_type: "writer" }), null, command);
+        }
+        for (const command of unsupportedShellReads) {
+          assert.match(shell(command).permissionDecisionReason, readOnlyDenial, command);
         }
         for (const command of shellReads) assert.equal(shell(command), null, command);
       }

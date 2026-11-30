@@ -6,8 +6,10 @@ import os from "node:os";
 import path from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { denialLane, denialModel } from "./denial-metadata.mjs";
+import { isAllowedReadOnlyWorkerShell } from "./read-only-shell.mjs";
 import { CONFIG_MISSING, delegateTier, resolvePath, selectWorkerProfile, t3Thread, topLevelT3Thread, t3WorkerTier } from "./worker-context.mjs";
 
+const USE_READ_ONLY_WORKER_ALLOWLIST = true; // Set to false to restore mutatingBash for Workers.
 const APPROVAL = "L3 Opus Worker needs the user's approval for this task (orchestrate-harnesses Worker ladder).";
 const PROTECTED_BRANCH_REASON = "The local main branch is protected. Use a task branch, origin/main, " +
   "or git switch -c <task> origin/main.";
@@ -35,8 +37,9 @@ const RULE = {
 const T3_MODEL = "Set target.model (and effort in target.options) for the Worker tier you chose " +
   "before dispatching with delegate_task.";
 const READ_ONLY_STAMP = "This Worker is read-only: no file writes or edits (including write_file and edit_file), commits, pushes, PRs, or other state changes. " +
-  "Do not use heredocs, python3 or node scripts, git fetch, or shell redirections. " +
-  "Use native read tools or simple read-only commands. Return drafted text or reports in your reply without writing them to disk.";
+  "Use native read tools or a single literal shell command: cat, grep, head, ls, pwd, tail, wc, or " +
+  "git --no-pager <diff|log|show|status|rev-parse|ls-files> (diff, log, and show require --no-ext-diff). " +
+  "Return drafted text or reports in your reply.";
 const THREAD_LAUNCH = "Managers may launch a top-level T3 thread only when the user requests one; " +
   "set nonblank environmentId and projectId and select an exact configured model. " +
   "For models listed in policy.manager_models, quote the user's approval in the launch text as `L3 approval: <link to the approval>`. " +
@@ -1824,10 +1827,11 @@ async function main() {
     const agyManagementWrite = agyManagementTool && !agyManagementRead;
     const agyStateWrite = agyManagementWrite;
     const isPatch = codex && tool === "apply_patch";
-    const shellWrite = (isShell || (codex && tool === "exec_command")) && mutatingBash(shellCommand);
-    if ((isEdit || agyStateWrite || isPatch || shellWrite) &&
+    const workerShellDenied = (isShell || (codex && tool === "exec_command")) &&
+      (USE_READ_ONLY_WORKER_ALLOWLIST ? !isAllowedReadOnlyWorkerShell(shellCommand) : mutatingBash(shellCommand));
+    if ((isEdit || agyStateWrite || isPatch || workerShellDenied) &&
         await readOnlyWorker(workers, event, agy, agyManager, agyThread)) {
-      emitPreToolUse("deny", "Read-only Workers cannot edit files or run shell commands that change files or state.", RULE.readOnlyWorker);
+      emitPreToolUse("deny", "Read-only Workers cannot edit files or run shell commands outside the approved subset.", RULE.readOnlyWorker);
       return;
     }
     const suppliedCwd = shellInput.workdir ?? shellInput.Cwd ?? event.cwd;
@@ -1971,7 +1975,7 @@ async function main() {
         reason = managerGateReason(agyStateWrite ? tool : `${tool} to ${filePath || "a file"}`, stateFile);
       }
     }
-    if (enforceManager && !decision && isShell && shellWrite && !managerGoalCommand && !managerGithubRead &&
+    if (enforceManager && !decision && isShell && mutatingBash(shellCommand) && !managerGoalCommand && !managerGithubRead &&
         (host !== "claude" || mutatingBash(shellCommand, true))) {
       decision = "deny";
       rule = RULE.managerShellWrite;
