@@ -241,7 +241,7 @@ function chiefInboxBlocks(workers, input) {
 }
 
 // Port of Python shlex (posix mode, punctuation_chars=";|&()\n", whitespace " \t\r", commenters "#").
-const PUNCTUATION = ";|&(){}\n";
+const PUNCTUATION = ";|&()\n";
 const WHITESPACE = " \t\r";
 const ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*=/;
 const WORDCHARS = new Set(
@@ -461,7 +461,7 @@ function shellCommands(command) {
       index += 2;
     } else tokens.push(raw[index++]);
   }
-  const separators = new Set([";", "|", "&", "&&", "||", "(", ")", "{", "}", "\n", "do", "then", "!", "while", "until"]);
+  const separators = new Set([";", "|", "&", "&&", "||", "(", ")", "\n", "do", "then", "!", "while", "until"]);
   const commands = [];
   let current = [];
   let cdPrefix = null;
@@ -861,17 +861,16 @@ function registeredScheduleAllowed(file, event, input, { thread, codex }) {
 }
 
 function literalShellBody(words) {
-  const [program, ...args] = words;
+  const [program, ...args] = commandWords(words);
   const name = path.basename(program ?? "");
-  if (name === "eval") return (args[0] === "--" ? args.slice(1) : args).join(" ");
+  if (name === "eval") return args.join(" ");
   if (!["bash", "sh", "zsh", "dash", "ksh"].includes(name)) return undefined;
   const flag = args.findIndex((arg) => /^-[a-zA-Z]*c[a-zA-Z]*$/.test(arg));
-  return flag === -1 ? undefined : args[flag + 1] === "--" ? args[flag + 2] : args[flag + 1];
+  return flag === -1 ? undefined : args[flag + 1];
 }
 
 function afterCdPrefix(words) {
-  const separator = words.indexOf("&&") !== -1 ? words.indexOf("&&") : words.indexOf("||");
-  return words[0] === "cd" && separator !== -1 ? words.slice(separator + 1) : words;
+  return words[0] === "cd" && ["&&", "||"].includes(words[2]) ? words.slice(3) : words;
 }
 
 const CODEX_EXEC_EXPLICIT_MODEL = "Set an explicit Worker model with standalone codex exec -m <model> before the brief.";
@@ -977,136 +976,82 @@ function codexExecDispatch(command, workers, event) {
   });
 }
 
-const AUTOMATION_SHELL_FALLBACK_RE = /(?:^|[;&|\n]+)\s*(?:sudo\s+)?(?:crontab\b(?!\s+-[lr]\b)|systemctl\s+(?:enable|start|restart|daemon-reload)\b|(?:\S*\/)?systemd-run\b|at\b(?!q\b|rm\b)|nohup\b|daemonize\b|setsid\b)/i;
-const SUDO_VALUE_FLAGS = new Set(["-u", "--user", "-g", "--group", "-h", "--host", "-p", "--prompt",
-  "-r", "--role", "-t", "--type", "-C", "--close-from", "-D", "--chdir", "-T", "--command-timeout",
-  "-U", "--other-user"]);
-
-function unwrapAutomationCommand(words) {
-  let argv = [...words];
-  while (argv.length) {
-    while (ASSIGNMENT.test(argv[0] ?? "")) argv = argv.slice(1);
-    const name = path.basename(argv[0] ?? "").toLowerCase();
-    if (["if", "elif", "else", "{", "}", "time"].includes(name)) { argv = argv.slice(1); continue; }
-    if (name === "coproc") { argv = argv.slice(argv[1] && !argv[1].startsWith("-") && !argv[1].includes("=") ? 2 : 1); continue; }
-    let index = 1;
-    if (name === "env") {
-      while (index < argv.length) {
-        const arg = argv[index];
-        if (arg === "--") { index++; break; }
-        if (["-i", "-0", "-v", "--ignore-environment", "--null", "--debug"].includes(arg)) index++;
-        else if (["-u", "--unset", "-C", "--chdir", "-S", "--split-string"].includes(arg)) index += 2;
-        else if (arg.startsWith("--unset=") || arg.startsWith("--chdir=") || arg.startsWith("--split-string=")) index++;
-        else if (arg.startsWith("-") || ASSIGNMENT.test(arg)) index++;
-        else break;
-      }
-      argv = argv.slice(index); continue;
-    }
-    if (name === "command") {
-      while (["-p", "-v", "-V"].includes(argv[index])) index++;
-      argv = argv.slice(argv[index] === "--" ? index + 1 : index); continue;
-    }
-    if (name === "exec") {
-      while (argv[index]?.startsWith("-") && argv[index] !== "--") {
-        const option = argv[index++];
-        if (option === "-a") index++;
-      }
-      argv = argv.slice(argv[index] === "--" ? index + 1 : index); continue;
-    }
-    if (name === "sudo") {
-      while (index < argv.length) {
-        const arg = argv[index];
-        if (arg === "--") { index++; break; }
-        if (!arg.startsWith("-")) {
-          if (ASSIGNMENT.test(arg)) { index++; continue; }
-          break;
+function maskQuotedLiterals(command) {
+  function scan(source, start, stopChar) {
+    let out = "";
+    let i = start;
+    let parenDepth = 0;
+    while (i < source.length) {
+      const ch = source[i];
+      if (ch === "\\" && i + 1 < source.length) { out += source.slice(i, i + 2); i += 2; continue; }
+      if (ch === "$" && source[i + 1] === "'") {
+        let j = i + 2;
+        while (j < source.length && source[j] !== "'") {
+          if (source[j] === "\\" && j + 1 < source.length) j += 2;
+          else j++;
         }
-        index++;
-        if (SUDO_VALUE_FLAGS.has(arg)) index++;
-        else if (/^-[A-Za-z]+$/.test(arg)) {
-          const chars = arg.slice(1);
-          const valueOption = chars.search(/[ughpr tCTDU]/);
-          if (valueOption !== -1 && valueOption === chars.length - 1) index++;
+        if (j >= source.length) return null;
+        out += "$'" + " ".repeat(j - i - 2) + "'"; i = j + 1; continue;
+      }
+      if (ch === "'") {
+        const close = source.indexOf("'", i + 1);
+        if (close === -1) return null;
+        out += "'" + " ".repeat(close - i - 1) + "'"; i = close + 1; continue;
+      }
+      if (ch === '"') {
+        out += '"'; i++;
+        while (i < source.length) {
+          if (source[i] === "\\" && i + 1 < source.length) { out += "  "; i += 2; continue; }
+          if (source[i] === '"') { out += '"'; i++; break; }
+          if (source[i] === "$" && source[i + 1] === "(") {
+            out += "$(";
+            const inner = scan(source, i + 2, ")");
+            if (!inner) return null;
+            out += inner.out; i = inner.next; continue;
+          }
+          if (source[i] === "\x60") {
+            out += "\x60"; i++;
+            while (i < source.length && source[i] !== "\x60") {
+              if (source[i] === "\\" && i + 1 < source.length) { out += source.slice(i, i + 2); i += 2; }
+              else { out += source[i]; i++; }
+            }
+            if (i >= source.length) return null;
+            out += "\x60"; i++; continue;
+          }
+          out += " "; i++;
         }
-        else if (/^--(?:user|group|host|prompt|role|type|close-from|chdir|command-timeout|other-user)=/.test(arg)) continue;
+        if (i > source.length || source[i - 1] !== '"') return null;
+        continue;
       }
-      argv = argv.slice(index); continue;
-    }
-    if (name === "nice") {
-      while (argv[index]?.startsWith("-") && argv[index] !== "--") {
-        const arg = argv[index++];
-        if (["-n", "--adjustment"].includes(arg)) index++;
+      if (stopChar === ")") {
+        if (ch === "(") { parenDepth++; out += ch; i++; continue; }
+        if (ch === ")") {
+          if (parenDepth === 0) return { out: out + ch, next: i + 1 };
+          parenDepth--; out += ch; i++; continue;
+        }
       }
-      argv = argv.slice(argv[index] === "--" ? index + 1 : index); continue;
+      out += ch; i++;
     }
-    if (name === "ionice") {
-      while (argv[index]?.startsWith("-") && argv[index] !== "--") {
-        const arg = argv[index++];
-        if (["-c", "-n", "-p", "-P", "-u", "--class", "--classdata"].includes(arg)) index++;
-      }
-      argv = argv.slice(argv[index] === "--" ? index + 1 : index); continue;
-    }
-    if (name === "timeout") { argv = withoutTimeout(argv); if (argv[0] === "timeout") return argv; continue; }
-    break;
+    return stopChar !== null ? null : { out, next: i };
   }
-  return argv;
-}
-
-function hasAutomationSubstitution(command) {
-  let quote = "";
-  for (let index = 0; index < command.length; index++) {
-    const char = command[index];
-    if (quote === "'") { if (char === "'") quote = ""; continue; }
-    if (char === "\\") { index++; continue; }
-    if (quote === '"') { if (char === '"') { quote = ""; continue; } }
-    else if (char === "'") { quote = "'"; continue; }
-    else if (char === '"') { quote = '"'; continue; }
-    if (char === '`') {
-      const end = command.indexOf('`', index + 1);
-      if (end !== -1 && isAutomationShellCommand(command.slice(index + 1, end))) return true;
-      if (end !== -1) index = end;
-      continue;
-    }
-    if (char === "$" && command[index + 1] === "(") {
-      let depth = 1, innerQuote = "", end = index + 2;
-      for (; end < command.length && depth; end++) {
-        const next = command[end];
-        if (next === "\\") { end++; continue; }
-        if (innerQuote === "'") { if (next === "'") innerQuote = ""; continue; }
-        if (next === "'" || next === '"') { innerQuote = innerQuote === next ? "" : innerQuote || next; continue; }
-        if (next === "(") depth++;
-        else if (next === ")") depth--;
-      }
-      if (depth === 0 && isAutomationShellCommand(command.slice(index + 2, end - 1))) return true;
-      index = end - 1;
-    }
-  }
-  return false;
+  const result = scan(command, 0, null);
+  return result ? result.out : command;
 }
 
 function isAutomationShellCommand(command) {
-  if (hasAutomationSubstitution(command)) return true;
+  const masked = maskQuotedLiterals(command);
+  if (/(?:^|[;&|\n(\x60]+)\s*(?:sudo\s+)?(?:crontab\b(?!\s+-[lr]\b)|systemctl\s+(?:--(?:user|system)\s+)?(?:enable|start|restart|daemon-reload)\b|(?:\S*\/)?systemd-run\b|at\b(?!q\b|rm\b)|nohup\b|daemonize\b|setsid\b)/i.test(masked)) return true;
+  if (!command.includes("systemd-run")) return false;
   try {
     return shellCommands(command).some((words) => {
-      const argv = unwrapAutomationCommand(afterCdPrefix(words));
-      const name = path.basename(argv[0] ?? "").toLowerCase();
-      if (["systemd-run", "nohup", "daemonize", "setsid", "at"].includes(name)) return true;
-      if (name === "crontab" && !(argv.length === 2 && ["-l", "-r"].includes(argv[1]))) return true;
-      if (name === "systemctl") {
-        const valueFlags = new Set(["-H", "--host", "-M", "--machine", "--root", "-t", "--type", "--state",
-          "-p", "--property", "-o", "--output", "-n", "--lines"]);
-        let index = 1;
-        while (index < argv.length) {
-          const arg = argv[index++];
-          if (valueFlags.has(arg)) index++;
-          else if (["enable", "start", "restart", "daemon-reload"].includes(arg)) return true;
-        }
-      }
-      const body = literalShellBody(argv);
+      const statement = afterCdPrefix(words);
+      const [program] = commandWords(statement);
+      if (path.basename(program ?? "") === "systemd-run") return true;
+      const body = literalShellBody(statement);
       return Boolean(body && isAutomationShellCommand(body));
     });
   } catch {
-    return AUTOMATION_SHELL_FALLBACK_RE.test(command);
+    return true;
   }
 }
 
