@@ -111,6 +111,32 @@ describe("policy hook", () => {
     fs.writeFileSync(workers, JSON.stringify(bundle));
   }
 
+  function configureObservers(...observer_threads) {
+    const overlay = path.join(directory, "observer-workers.yml");
+    fs.writeFileSync(overlay, JSON.stringify({ policy: { observer_threads } }));
+    bundle = workerBundle(WORKERS, [overlay]);
+    fs.writeFileSync(workers, JSON.stringify(bundle));
+  }
+
+  function mapT3Sessions(home, thread, lineage, sessions, driver, ownerNodeId = null) {
+    const file = path.join(home, "userdata/statev2.sqlite");
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    const db = new DatabaseSync(file);
+    try {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS orchestration_v2_projection_threads (thread_id TEXT PRIMARY KEY, payload_json TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS orchestration_v2_projection_provider_threads (
+          thread_id TEXT NOT NULL, driver TEXT NOT NULL, owner_node_id TEXT, payload_json TEXT NOT NULL
+        );
+      `);
+      db.prepare("INSERT INTO orchestration_v2_projection_threads VALUES (?, ?)").run(thread, JSON.stringify({ lineage }));
+      const insert = db.prepare("INSERT INTO orchestration_v2_projection_provider_threads VALUES (?, ?, ?, ?)");
+      for (const nativeId of sessions) insert.run(thread, driver, ownerNodeId, JSON.stringify({ nativeThreadRef: { nativeId } }));
+    } finally {
+      db.close();
+    }
+  }
+
   test("the Chief inbox requires one final footer and leaves other destinations alone", () => {
     const env = t3Env("manager-thread");
     const call = (message, input = {}) => invoke(JSON.stringify({
@@ -223,16 +249,21 @@ describe("policy hook", () => {
     for (const command of shellReads) assert.equal(call("Bash", { command }, "fast"), null, command);
   });
 
-  test("denial records contain only metadata and use the thread ID or cwd basename", () => {
-    const call = (tool_name, tool_input, thread) => invoke(JSON.stringify({
-      session_id: "denial-manager", tool_name, tool_input, cwd: "/sensitive/parent/worktree",
-    }), { ...process.env, T3CODE_THREAD_ID: thread });
-    assert.equal(call("Read", { file_path: "/sensitive/input" }, "t3-lane"), null);
-    assert.equal(call("Edit", { file_path: "/sensitive/output", new_string: "private text" }, "t3-lane").permissionDecision, "deny");
-    assert.equal(call("Bash", { command: "echo private-command > /sensitive/file" }, "").permissionDecision, "deny");
+  test("denial records use a checkout slug and log the active model when available", () => {
+    const call = (tool_name, tool_input, cwd, model, modelEnv = {}) => invoke(JSON.stringify({
+      session_id: "denial-manager", tool_name, tool_input, cwd, model,
+    }), { ...t3Env("synthetic-thread"), ...modelEnv });
+    const worktree = "/workspace/.t3/worktrees/Example Repo/task-branch/subdir";
+    assert.equal(call("Read", { file_path: "/workspace/input" }, worktree), null);
+    const edit = { file_path: "/workspace/output", new_string: "private text" };
+    assert.equal(call("Edit", edit, worktree, "example/event-model", { T3CODE_MODEL: "example/env-model" }).permissionDecision, "deny");
+    assert.equal(call("Edit", edit, "/workspace/ Plain_Checkout ", undefined,
+      { ANTHROPIC_MODEL: " example/env-model " }).permissionDecision, "deny");
+    assert.equal(call("Bash", { command: "echo private-command > /workspace/file" }, "/workspace/Repo").permissionDecision, "deny");
     assert.deepEqual(denialEntries(), [
-      { host: "claude", tool: "Edit", rule: "manager-edit", role: "manager", lane: "t3-lane" },
-      { host: "claude", tool: "Bash", rule: "manager-shell-write", role: "manager", lane: "worktree" },
+      { host: "claude", tool: "Edit", rule: "manager-edit", role: "manager", lane: "example-repo", model: "example/event-model" },
+      { host: "claude", tool: "Edit", rule: "manager-edit", role: "manager", lane: "plain-checkout", model: "example/env-model" },
+      { host: "claude", tool: "Bash", rule: "manager-shell-write", role: "manager", lane: "repo", model: null },
     ]);
   });
 
@@ -631,6 +662,31 @@ describe("policy hook", () => {
     const sixth = call("Read");
     assert.equal(sixth.permissionDecision, "deny");
     assert.match(sixth.permissionDecisionReason, /sixth counted work call \(Read\)/);
+  });
+
+  test("Claude observer threads skip only the work count using T3 identity or a native session", () => {
+    const observer = "observer-thread";
+    configureObservers(observer);
+    const env = { ...t3Env(), NODE_OPTIONS: "--disable-warning=ExperimentalWarning" };
+    const lineage = { relationshipToParent: null };
+    mapT3Sessions(env.T3CODE_HOME, observer, lineage, ["observer-native"], "claudeAgent");
+    mapT3Sessions(env.T3CODE_HOME, "other-driver-thread", lineage, ["observer-native"], "codex");
+    for (const [session_id, thread] of [["observer-env", ` ${observer} `], ["observer-native", ""], ["regular-native", ""]]) {
+      const call = (details) => invoke(JSON.stringify({ session_id, ...details }), { ...env, T3CODE_THREAD_ID: thread });
+      call({ hook_event_name: "UserPromptSubmit", prompt: "Inspect the workspace." });
+      const read = () => call({ tool_name: "Read" });
+      for (let index = 0; index < 5; index++) assert.equal(read(), null);
+      if (session_id === "regular-native") {
+        assert.match(read().permissionDecisionReason, /sixth counted work call/);
+        continue;
+      }
+      assert.equal(read(), null);
+      for (const [command, reason] of [["git worktree add task main", /local main branch is protected/],
+        ["while true; do sleep 1; done", /Sleep loops are disabled/]]) {
+        assert.match(call({ tool_name: "Bash", tool_input: { command } }).permissionDecisionReason, reason);
+      }
+      assert.match(call({ tool_name: "Edit", tool_input: { file_path: "notes.md" } }).permissionDecisionReason, /Manager work approval/);
+    }
   });
 
   test("manager observation reads do not use the five-call work allowance", () => {
@@ -1813,18 +1869,19 @@ describe("policy hook", () => {
 
     test("unenrolled top-level threads report the enrolment hint and an unknown role", () => {
       const id = "thread-unenrolled";
-      const unenrolled = { ...env, T3CODE_THREAD_ID: id };
+      const unenrolled = { ...env, T3CODE_THREAD_ID: id, T3CODE_MODEL: "" };
+      const context = { cwd: "/workspace/Example Checkout" };
       const hint = "This top-level Antigravity thread is not enrolled as a Manager, so Worker rules apply. " +
         `To use Manager rules, ask the harness owner to enrol thread ${id}.`;
-      assert.ok(antigravity(edit(), unenrolled).reason.endsWith(hint));
-      assert.ok(antigravity(launch, unenrolled).reason.endsWith(hint));
-      assert.ok(antigravity({ name: "swarm" }, unenrolled).reason.endsWith(hint));
-      assert.doesNotMatch(antigravity(edit(), { ...env, T3CODE_THREAD_ID: child }).reason, /enrol thread/);
+      assert.ok(antigravity(edit(), unenrolled, context).reason.endsWith(hint));
+      assert.ok(antigravity(launch, unenrolled, context).reason.endsWith(hint));
+      assert.ok(antigravity({ name: "swarm" }, unenrolled, { ...context, model: "example/early-denial-model" }).reason.endsWith(hint));
+      assert.doesNotMatch(antigravity(edit(), { ...unenrolled, T3CODE_THREAD_ID: child }, context).reason, /enrol thread/);
       assert.deepEqual(denialEntries(), [
-        { host: "antigravity", tool: "write_to_file", rule: "read-only-worker", role: "unknown", lane: id },
-        { host: "antigravity", tool: "mcp_t3-code_t3_thread_launch", rule: "thread-launch", role: "unknown", lane: id },
-        { host: "antigravity", tool: "swarm", rule: "native-subagent", role: "unknown", lane: id },
-        { host: "antigravity", tool: "write_to_file", rule: "read-only-worker", role: "worker", lane: child },
+        { host: "antigravity", tool: "write_to_file", rule: "read-only-worker", role: "unknown", lane: "example-checkout", model: null },
+        { host: "antigravity", tool: "mcp_t3-code_t3_thread_launch", rule: "thread-launch", role: "unknown", lane: "example-checkout", model: null },
+        { host: "antigravity", tool: "swarm", rule: "native-subagent", role: "unknown", lane: "example-checkout", model: "example/early-denial-model" },
+        { host: "antigravity", tool: "write_to_file", rule: "read-only-worker", role: "worker", lane: "example-checkout", model: null },
       ]);
     });
 
@@ -2092,6 +2149,18 @@ describe("policy hook", () => {
       assert.deepEqual(antigravity(call("t3_thread_send"), env, prompt), { decision: "allow" });
       assert.match(antigravity(read, env, prompt).reason, /sixth counted work call/);
       assert.deepEqual(antigravity(read, env, { lastUserInput: "Review the next file." }), { decision: "allow" });
+    });
+
+    test("an enrolled Antigravity observer skips only the work count", () => {
+      configureObservers(manager);
+      const prompt = { lastUserInput: "Inspect the workspace." };
+      const read = { name: "view_file", args: { AbsolutePath: "/workspace/file.mjs" } };
+      for (let index = 0; index < 6; index++) assert.deepEqual(antigravity(read, env, prompt), { decision: "allow" });
+      assert.match(antigravity(edit(), env, prompt).reason, /Manager work approval/);
+      const run = (CommandLine) => antigravity({ name: "run_command", args: { CommandLine } }, env, prompt);
+      assert.match(run("git worktree add task main").reason, /local main branch is protected/);
+      assert.match(run("while true; do sleep 1; done").reason, /Sleep loops are disabled/);
+      assert.equal(antigravity(call("schedule_task", { enabled: true }), env, prompt).decision, "deny");
     });
 
     test("Antigravity Manager sends to Chief retain queue mode and enforce the inbox", () => {
@@ -2423,25 +2492,10 @@ describe("policy hook", () => {
     const t3Home = () => path.join(directory, "t3");
     const databaseFile = () => path.join(t3Home(), "userdata/statev2.sqlite");
     function mapCodexSessions(thread, lineage, sessions, ownerNodeId = null) {
-      const file = databaseFile();
-      fs.mkdirSync(path.dirname(file), { recursive: true });
-      const db = new DatabaseSync(file);
-      try {
-        db.exec(`
-          CREATE TABLE IF NOT EXISTS orchestration_v2_projection_threads (thread_id TEXT PRIMARY KEY, payload_json TEXT NOT NULL);
-          CREATE TABLE IF NOT EXISTS orchestration_v2_projection_provider_threads (
-            thread_id TEXT NOT NULL, driver TEXT NOT NULL, owner_node_id TEXT, payload_json TEXT NOT NULL
-          );
-        `);
-        db.prepare("INSERT INTO orchestration_v2_projection_threads VALUES (?, ?)").run(thread, JSON.stringify({ lineage }));
-        const insert = db.prepare("INSERT INTO orchestration_v2_projection_provider_threads VALUES (?, 'codex', ?, ?)");
-        for (const nativeId of sessions) insert.run(thread, ownerNodeId, JSON.stringify({ nativeThreadRef: { nativeId } }));
-      } finally {
-        db.close();
-      }
+      mapT3Sessions(t3Home(), thread, lineage, sessions, "codex", ownerNodeId);
     }
 
-    const event = (hook_event_name, session_id, details) => codex({
+    const event = (hook_event_name, session_id, details, env) => codex({
       hook_event_name, session_id, turn_id: "turn-1", ...details,
     }, {
       ...process.env,
@@ -2449,6 +2503,7 @@ describe("policy hook", () => {
       T3CODE_HOME: t3Home(),
       T3CODE_THREAD_ID: "",
       NODE_OPTIONS: "--disable-warning=ExperimentalWarning",
+      ...env,
     });
     const prompt = (session, text = "Plan and delegate.", details) => event("UserPromptSubmit", session, { prompt: text, ...details });
     const tool = (session, tool_name, tool_input = {}, details) => event("PreToolUse", session, { tool_name, tool_input, ...details });
@@ -2614,6 +2669,32 @@ describe("policy hook", () => {
       assert.match(tool("lifecycle", "Read").permissionDecisionReason, /sixth counted work call/);
     });
 
+    test("Codex resolves enrolled observer threads by native session or T3 identity", () => {
+      const observer = "observer-thread";
+      const regular = "regular-thread";
+      const lineage = { relationshipToParent: null };
+      configureObservers(observer);
+      mapCodexSessions(observer, lineage, ["observer-native", "legacy-observer-native"]);
+      mapCodexSessions(regular, lineage, ["regular-native"]);
+      writeEnrolment({ sessions: ["legacy-observer-native", "observer-env"], threads: [observer, regular] });
+      for (const session of ["observer-native", "legacy-observer-native", "regular-native"]) {
+        prompt(session);
+        const read = () => tool(session, "exec_command", { cmd: "pwd" });
+        for (let index = 0; index < 5; index++) assert.equal(read(), null);
+        if (session === "regular-native") {
+          assert.match(read().permissionDecisionReason, /sixth counted work call/);
+          continue;
+        }
+        assert.equal(read(), null);
+        assert.match(patch(session).permissionDecisionReason, /Manager work approval/);
+        assert.match(bash(session, "git worktree add task main").permissionDecisionReason, /local main branch is protected/);
+        assert.match(bash(session, "while true; do sleep 1; done").permissionDecisionReason, /Sleep loops are disabled/);
+      }
+      const native = (hook, details) => event(hook, "observer-env", details, { T3CODE_THREAD_ID: observer });
+      native("UserPromptSubmit", { prompt: "Inspect the workspace." });
+      for (let index = 0; index < 6; index++) assert.equal(native("PreToolUse", { tool_name: "Read" }), null);
+    });
+
     test("enrolled Codex Managers count apply_patch even when the patch is denied", () => {
       enrol("counted");
       for (const session of ["counted", "not-counted"]) {
@@ -2677,15 +2758,16 @@ describe("policy hook", () => {
       const name = "mcp__t3_code__watch_pull_request";
       const target = { repository: "org/project", number: 1 };
       const cwd = "/checkout/test-lane";
-      const unenrolled = tool("unenrolled-native", name, target, { cwd });
+      const model = "example/codex-model";
+      const unenrolled = tool("unenrolled-native", name, target, { cwd, model });
       assert.match(unenrolled.permissionDecisionReason, /do not expose reliable standalone Manager\/Worker role metadata/);
       assert.match(unenrolled.permissionDecisionReason, /ask the harness owner to enrol session unenrolled-native\.$/);
-      const child = tool("child-native", name, target, { cwd, agent_id: "child" });
+      const child = tool("child-native", name, target, { cwd, model, agent_id: "child" });
       assert.doesNotMatch(child.permissionDecisionReason, /enrol session/);
       const entries = denialEntries();
       assert.deepEqual(entries.map(({ lane, ...entry }) => entry), [
-        { host: "codex", tool: name, rule: "unknown-automation", role: "unknown" },
-        { host: "codex", tool: name, rule: "worker-automation", role: "worker" },
+        { host: "codex", tool: name, rule: "unknown-automation", role: "unknown", model },
+        { host: "codex", tool: name, rule: "worker-automation", role: "worker", model },
       ]);
       assert.equal(entries[0].lane, "test-lane");
     });

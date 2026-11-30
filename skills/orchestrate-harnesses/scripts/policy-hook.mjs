@@ -1164,13 +1164,18 @@ function policyStateDirectory() {
 const isSessionId = (value) => typeof value === "string" && /^[A-Za-z0-9_-]+$/.test(value);
 const isT3ThreadId = (value) => typeof value === "string" && value.length > 0 && value === value.trim();
 
-function appendDenial(host, tool, rule, role, cwd) {
+function appendDenial(host, tool, rule, role, cwd, eventModel) {
   try {
     const time = new Date().toISOString();
-    const lane = process.env.T3CODE_THREAD_ID?.trim() || path.basename(cwd || process.cwd());
+    const directoryPath = path.normalize(cwd || process.cwd());
+    const project = /(?:^|\/)\.t3\/worktrees\/([^/]+)\/[^/]+/.exec(directoryPath)?.[1] ?? path.basename(directoryPath);
+    const lane = project.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || "unknown";
+    const hostModel = host === "claude" ? process.env.ANTHROPIC_MODEL : host === "codex" ? process.env.CODEX_MODEL : undefined;
+    const model = [eventModel, process.env.T3CODE_MODEL, hostModel]
+      .find((value) => typeof value === "string" && value.trim())?.trim() ?? null;
     const directory = path.join(policyStateDirectory(), "denials");
     fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
-    const entry = { time, host, tool: typeof tool === "string" ? tool : "unknown", rule, role, lane };
+    const entry = { time, host, tool: typeof tool === "string" ? tool : "unknown", rule, role, lane, model };
     fs.appendFileSync(path.join(directory, `${time.slice(0, 10)}.jsonl`), JSON.stringify(entry) + "\n", {
       mode: 0o600,
       flag: fs.constants.O_WRONLY | fs.constants.O_APPEND | fs.constants.O_CREAT | fs.constants.O_NOFOLLOW,
@@ -1178,6 +1183,22 @@ function appendDenial(host, tool, rule, role, cwd) {
   } catch {
     // A logging failure must never affect a tool decision.
   }
+}
+
+async function isObserverThread(workers, event, thread, sessionDriver) {
+  try {
+    const { config } = selectWorkerProfile(JSON.parse(fs.readFileSync(workers, "utf8")), event);
+    const threads = config.policy.observer_threads;
+    if (!Array.isArray(threads) || !threads.length) return false;
+    if (thread) return threads.includes(thread);
+    if (sessionDriver) {
+      const row = await t3Thread(event.session_id, { sessionDriver });
+      return topLevelT3Thread(row) && threads.includes(row.threadId);
+    }
+  } catch {
+    // Missing or unreadable policy leaves the counted-work limit in effect.
+  }
+  return false;
 }
 
 function managerStatePath(event) {
@@ -1563,6 +1584,7 @@ async function main() {
   const agy = host === "antigravity";
   let logTool;
   let logCwd;
+  let logModel;
   let role = "unknown";
   let enrolmentHint;
   const emitPreToolUse = (decision, reason, rule) => {
@@ -1572,7 +1594,7 @@ async function main() {
       if (codex) reason += " Get the user's approval, then retry.";
     }
     if (decision === "deny") {
-      appendDenial(agy || codex ? host : "claude", logTool, rule, role, logCwd);
+      appendDenial(agy || codex ? host : "claude", logTool, rule, role, logCwd, logModel);
       if (enrolmentHint) reason += ` ${enrolmentHint}`;
     }
     emit(agy ? { decision, ...(reason ? { reason } : {}) } : {
@@ -1590,6 +1612,8 @@ async function main() {
     let event = JSON.parse(fs.readFileSync(0, "utf8"));
     if (!isDict(event)) return;
     logCwd = typeof event.cwd === "string" ? event.cwd : undefined;
+    logModel = event.model;
+    const thread = process.env.T3CODE_THREAD_ID?.trim();
     let agyManager = false;
     let agyThread;
     let agyTurn;
@@ -1601,7 +1625,6 @@ async function main() {
       logTool = toolCall.name;
       if (tool === "run_command" && typeof args.Cwd === "string") logCwd = args.Cwd;
       if (tool === "mcp__t3_code__delegate_task" && !isDict(args.target)) args.target = {};
-      const thread = process.env.T3CODE_THREAD_ID?.trim();
       agyThread = await t3Thread(thread);
       agyManager = antigravityManager(thread, agyThread);
       agyRoleResolved = true;
@@ -1636,7 +1659,7 @@ async function main() {
     const sessions = enrolment?.sessions;
     const threads = enrolment?.threads;
     const sessionEnrolled = Array.isArray(sessions) && sessions.every(isSessionId) && sessions.includes(event.session_id);
-    const codexThread = codexTopLevel && !sessionEnrolled ? await t3Thread(event.session_id, { byCodexSession: true }) : undefined;
+    const codexThread = codexTopLevel && !sessionEnrolled ? await t3Thread(event.session_id, { sessionDriver: "codex" }) : undefined;
     const threadEnrolled = topLevelT3Thread(codexThread) && Array.isArray(threads) && threads.every(isT3ThreadId) &&
       threads.includes(codexThread.threadId);
     const codexManager = sessionEnrolled || threadEnrolled;
@@ -1803,7 +1826,7 @@ async function main() {
           let thread;
           if (codex) {
             // Session-enrolled Managers can resolve their role without a thread; schedules cannot.
-            const row = codexThread ?? await t3Thread(event.session_id, { byCodexSession: true });
+            const row = codexThread ?? await t3Thread(event.session_id, { sessionDriver: "codex" });
             if (topLevelT3Thread(row)) thread = row.threadId;
           } else {
             thread = process.env.T3CODE_THREAD_ID?.trim();
@@ -1845,7 +1868,8 @@ async function main() {
     if (!decision && mainLoop && !managerState.worker && !workApproved() && typeof tool === "string" &&
         !isStartupSkillRead(tool, args, typeof event.cwd === "string" && event.cwd ? event.cwd : process.cwd(), host) &&
         !isScheduleTask && !COUNT_EXEMPT.test(codex ? canonicalTool : tool) &&
-        !OBSERVATION_COUNT_EXEMPT.test(tool) && !isLocalWakeup && (!agyManagementTool || agyManagementWrite)) {
+        !OBSERVATION_COUNT_EXEMPT.test(tool) && !isLocalWakeup && (!agyManagementTool || agyManagementWrite) &&
+        !await isObserverThread(workers, event, codexThread?.threadId ?? thread, agy ? undefined : codex ? "codex" : "claudeAgent")) {
       try {
         managerState = updateManagerState(stateFile, (current) => current.turn !== managerState.turn
           ? current : { ...current, count: current.count + 1 });
