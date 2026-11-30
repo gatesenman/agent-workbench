@@ -23,7 +23,7 @@ const RULE = {
   protectedBranch: "protected-branch", polling: "github-polling", sleepLoop: "sleep-loop",
   ciDownload: "ci-download", delegationModel: "delegation-model", delegationTier: "delegation-tier",
   delegationIsolation: "delegation-isolation", dispatchApproval: "dispatch-approval", workerConfig: "worker-config",
-  workerEffort: "worker-effort",
+  workerEffort: "worker-effort", workerSandbox: "worker-sandbox",
   threadLaunch: "thread-launch", schedule: "schedule", browserManager: "browser-manager",
   managerWorkLimit: "manager-work-limit", managerEdit: "manager-edit", managerShellWrite: "manager-shell-write",
   codexShellApproval: "codex-shell-approval", modelOverride: "model-override", inheritedModel: "inherited-model",
@@ -682,7 +682,7 @@ function installedClaudeModel(cwd, named, expected) {
   }
 }
 
-function workerDispatch(file, event, { model, named, providerTier, brief, requiredModel, forceOpus = false, role }) {
+function workerDispatch(file, event, { model, named, providerTier, brief, requiredModel, forceOpus = false, role, isolation, codexExec }) {
   const explicit = (value) => typeof value === "string" && /^[a-zA-Z0-9][a-zA-Z0-9_./:-]*(?:\[1m\])?$/.test(value) &&
     !/^(?:default|inherit|auto)(?:\[1m\])?$/i.test(value);
   const missing = ["deny", requiredModel ?? INHERITED_MODEL, RULE.inheritedModel];
@@ -704,6 +704,14 @@ function workerDispatch(file, event, { model, named, providerTier, brief, requir
       return !tier.provider && (routes.includes(id) ||
         (tier.harness === "codex" && id === `codex/${tier.model}`));
     });
+    const tier = config.tiers[selected];
+    if (isolation === "worktree" && (tier?.access === "read-only" || tier?.isolation && !tier.isolation.includes(isolation))) {
+      return ["deny", `Worker ${selected} does not allow worktree isolation; use shared.`, RULE.delegationIsolation];
+    }
+    if (codexExec) {
+      const { decision, reason, rule } = solEffort({ name: selected, tier }, codexExec.effort, "model_reasoning_effort", false);
+      if (decision) return [decision, reason, rule];
+    }
     const subjects = role && Object.hasOwn(config.tiers, role) && role !== selected ? [role, selected] : [selected];
     for (const tier of subjects) {
       const level = config.ladder.find(({ tiers }) => tiers.includes(tier));
@@ -867,6 +875,11 @@ const CODEX_VALUE_FLAGS = new Set(["-c", "--config", "-s", "--sandbox", "-p", "-
   "--output-last-message", "--add-dir", "--enable", "--disable", "-a", "--ask-for-approval"]);
 const CODEX_SWITCHES = new Set(["--strict-config", "--skip-git-repo-check", "--ephemeral", "--json"]);
 const CODEX_INFO_FLAGS = new Set(["-h", "--help", "-V", "--version"]);
+const CODEX_EXEC_SUBCOMMANDS = new Set(["resume", "fork", "review", "help"]);
+// A conservative subset of shell syntax. Quotes may contain brief text, but
+// only single quotes may contain shell expansions or line breaks.
+const CODEX_LITERAL_SHELL = /^(?:[ \tA-Za-z0-9_.\/:=+-]|'[^']*'|"[^"$`\\!\r\n]*"|&&)*(?![\s\S])/;
+const TIMEOUT_DURATION = /^(?:\d+(?:\.\d*)?|\.\d+)[smhd]?$/;
 
 function withoutTimeout(words) {
   if (path.basename(words[0] ?? "") !== "timeout") return words;
@@ -877,12 +890,16 @@ function withoutTimeout(words) {
     if (["-k", "--kill-after", "-s", "--signal"].includes(flag)) index++;
     else if (!/^(?:--(?:foreground|preserve-status|verbose)|-v|--(?:kill-after|signal)=.+|-[ks].+)$/.test(flag)) return words;
   }
-  return /^(?:\d+(?:\.\d*)?|\.\d+)[smhd]?$/.test(words[index] ?? "") ? words.slice(index + 1) : words;
+  return TIMEOUT_DURATION.test(words[index] ?? "") ? words.slice(index + 1) : words;
 }
 
 function codexFlags(args) {
   let model;
   let cwd;
+  let sandbox;
+  let effort;
+  let danger = false;
+  let clean = true;
   let uncertain = false;
   let info = false;
   let index = 0;
@@ -893,11 +910,28 @@ function codexFlags(args) {
     else if (arg.startsWith("--model=")) model = arg.slice("--model=".length);
     else if (arg === "-C" || arg === "--cd") cwd = args[++index] ?? "";
     else if (arg.startsWith("--cd=") || arg.startsWith("-C=")) cwd = arg.startsWith("--cd=") ? arg.slice(5) : arg.slice(3);
-    else if (CODEX_VALUE_FLAGS.has(arg)) index++;
     else if (CODEX_INFO_FLAGS.has(arg)) info = true;
-    else if (!CODEX_SWITCHES.has(arg) && !CODEX_VALUE_FLAGS.has(arg.split("=", 1)[0])) uncertain = true;
+    else if (!CODEX_SWITCHES.has(arg)) {
+      const equals = arg.indexOf("=");
+      const flag = equals === -1 ? arg : arg.slice(0, equals);
+      if (!CODEX_VALUE_FLAGS.has(flag)) {
+        uncertain = true;
+        continue;
+      }
+      const value = equals === -1 ? args[++index] : arg.slice(equals + 1);
+      if (!value) uncertain = true;
+      if (flag === "-s" || flag === "--sandbox") {
+        danger ||= value === "danger-full-access";
+        uncertain ||= sandbox !== undefined && sandbox !== value;
+        sandbox = value;
+      } else if (flag === "-c" || flag === "--config") {
+        const effortConfig = /^model_reasoning_effort\s*=\s*(.*?)\s*$/.exec(value ?? "");
+        if (effortConfig) effort = effortConfig[1].replace(/^(["'])(.*)\1$/, "$2");
+        else if (value !== "approval_policy=never") clean = false;
+      } else clean = false; // Profiles, feature overrides, and output paths can change execution.
+    }
   }
-  return { model, cwd, uncertain, info, rest: args.slice(index) };
+  return { model, cwd, sandbox, effort, danger, clean, uncertain, info, rest: args.slice(index) };
 }
 
 function readCodexExec(tokens) {
@@ -917,16 +951,22 @@ function readCodexExec(tokens) {
   }
   const child = codexFlags(root.rest.slice(1));
   const prompt = child.rest[0] === "--" ? child.rest.slice(1) : child.rest;
+  const literal = cdPrefix ? words.slice(3) : words;
+  const timeout = ["timeout", "/usr/bin/timeout"].includes(literal[0]) && TIMEOUT_DURATION.test(literal[1] ?? "");
+  const direct = ["codex", "/usr/bin/codex"].includes(literal[timeout ? 2 : 0]);
   return { model: child.model ?? root.model, brief: prompt[0], cliCwd: child.cwd ?? root.cwd,
     shellCwd: cdPrefix ? words[1] : undefined, info: root.info || child.info,
+    sandbox: child.sandbox ?? root.sandbox, effort: child.effort ?? root.effort,
+    danger: root.danger || child.danger,
+    clean: direct && root.clean && child.clean && (!cdPrefix || !words[1].startsWith("-")),
     uncertain: root.uncertain || child.uncertain || prompt.length > 1 ||
+      (root.sandbox !== undefined && child.sandbox !== undefined && root.sandbox !== child.sandbox) ||
       (cdPrefix && words[2] !== "&&") || tokens.slice(offset).some(({ operator }) => operator) };
 }
 
-function codexExecDispatch(command, workers, event) {
-  if (!command.includes("codex")) return [];
-  const ambiguous = ["deny", CODEX_EXEC_EXPLICIT_MODEL, RULE.inheritedModel];
-  const source = command.trimStart().replace(/\n+$/, "");
+function readCodexExecCommand(command) {
+  if (!command.includes("codex")) return undefined;
+  const source = command.replace(/^[ \t\n]+|\n+$/g, "");
   const [header, ...body] = source.split("\n");
   let call;
   try {
@@ -934,24 +974,39 @@ function codexExecDispatch(command, workers, event) {
     const redirect = tokens.findIndex(({ operator, token }) => operator && token === "<<");
     if (redirect !== -1) {
       call = readCodexExec(tokens.slice(0, redirect));
-      if (!call) return [];
-      const delimiter = tokens[redirect + 1]?.token;
+      if (!call) return undefined;
+      const delimiterToken = tokens[redirect + 1];
+      const delimiter = delimiterToken?.token;
       if (tokens.length !== redirect + 2 || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(delimiter ?? "") ||
-          body.indexOf(delimiter) !== body.length - 1 || body.length === 0) return ambiguous;
+          body.indexOf(delimiter) !== body.length - 1 || body.length === 0) return { ...call, uncertain: true };
+      if (!delimiterToken.quoted && !delimiterToken.escaped && body.some((line) => /[$`]/.test(line))) {
+        return { ...call, uncertain: true };
+      }
+      const quoted = /<<[ \t]*'([A-Za-z_][A-Za-z0-9_]*)'[ \t]*$/.exec(header);
+      if (quoted?.[1] === delimiter && call.brief === "-") {
+        call.brief = body.slice(0, -1).join("\n");
+        call.clean &&= CODEX_LITERAL_SHELL.test(header.slice(0, quoted.index));
+      } else call.clean = false;
+      return call;
     }
   } catch {
     // A positional brief can span lines. The standalone lexer below handles it.
   }
-  if (!call) {
-    try {
-      call = readCodexExec(shlex(source, true, true));
-    } catch {
-      // The executable and subcommand can still be clear before a malformed brief.
-      return /^(?:cd [^\n;&|]+ && )?(?:timeout [^\n;&|]+ )?(?:[^\s;&|]+\/)?codex\b[^\n;&|]*\b(?:exec|e)\b/.test(source)
-        ? ambiguous : [];
-    }
+  try {
+    call = readCodexExec(shlex(source, true, true));
+    if (call) call.clean &&= CODEX_LITERAL_SHELL.test(source) && call.brief !== "-" && !CODEX_EXEC_SUBCOMMANDS.has(call.brief);
+    return call;
+  } catch {
+    // The executable and subcommand can still be clear before a malformed brief.
+    return /^(?:cd [^\n;&|]+ && )?(?:timeout [^\n;&|]+ )?(?:[^\s;&|]+\/)?codex\b[^\n;&|]*\b(?:exec|e)\b/.test(source)
+      ? { uncertain: true } : undefined;
   }
+}
+
+function codexExecDispatch(call, workers, event) {
   if (!call) return [];
+  if (call.danger) return ["deny", "Codex Workers cannot use danger-full-access. Set --sandbox to read-only or workspace-write.", RULE.workerSandbox];
+  const ambiguous = ["deny", CODEX_EXEC_EXPLICIT_MODEL, RULE.inheritedModel];
   if (call.uncertain) return ambiguous;
   if (call.info) return [];
   let cwd = event.cwd || process.cwd();
@@ -961,8 +1016,14 @@ function codexExecDispatch(command, workers, event) {
     cwd = path.resolve(cwd, directory);
   }
   return workerDispatch(workers, { ...event, cwd }, {
-    model: call.model, brief: call.brief, requiredModel: CODEX_EXEC_EXPLICIT_MODEL,
+    model: call.model, brief: call.brief, requiredModel: CODEX_EXEC_EXPLICIT_MODEL, codexExec: call,
   });
+}
+
+function isCleanReadOnlyCodexExec(command, workers, event) {
+  const call = readCodexExecCommand(command);
+  return Boolean(call?.clean && call.uncertain === false && call.info === false &&
+    call.sandbox === "read-only" && call.brief?.trim() && !codexExecDispatch(call, workers, event)[0]);
 }
 
 function isAutomationShellCommand(command) {
@@ -1783,6 +1844,8 @@ async function main() {
     const command = agy ? shellInput.CommandLine
       : codex && tool === "exec_command" ? shellInput.command ?? shellInput.cmd : shellInput.command;
     const shellCommand = typeof command === "string" ? command : "";
+    const suppliedCwd = shellInput.workdir ?? shellInput.Cwd ?? event.cwd;
+    const callCwd = typeof suppliedCwd === "string" ? suppliedCwd : process.cwd();
     const oneShot = shellTool && ONE_SHOT_CALL.exec(shellCommand);
     if (oneShot || (shellTool && mentionsOneShotCall(shellCommand))) {
       try {
@@ -1801,6 +1864,13 @@ async function main() {
         "from an eligible T3 Worker for an unexpired job registered to this host and parent thread.", RULE.oneShotJob);
       return;
     }
+    // Only the verified command runs. The brief belongs to the child, not the
+    // Manager's shell, and this call is delegation for the Manager work limit.
+    if (mainLoop && !workerContext && shellTool &&
+        isCleanReadOnlyCodexExec(shellCommand, workers, { ...event, cwd: callCwd })) {
+      if (agy) emitPreToolUse("allow");
+      return;
+    }
     const standaloneProgram = isShell ? STANDALONE_SHELL.exec(shellCommand)?.[1] : undefined;
     const managerGoalCommand = mainLoop && !workerContext && standaloneProgram === "ostrom-goal";
     const managerGithubRead = mainLoop && !workerContext && isShell && isOneShotGithubRead(shellCommand);
@@ -1812,6 +1882,7 @@ async function main() {
         "of the turn for other shell work. Allowed standalone commands are cat, grep, head, ls, pwd, tail, wc, ostrom-goal, " +
         "awb or agent-workbench with workers, status [--json], version, lanes [--json], or ops thermal now, " +
         "and gh pr view/checks/list, gh issue view/list, gh run view/list, or read-only gh api. " +
+        "A verified standalone codex exec -s read-only invocation can dispatch a Worker. " +
         "Use a single command without pipes or &&. Send shell work such as rg or git to an L1/L2 Worker.", RULE.codexShellApproval);
       return;
     }
@@ -1830,8 +1901,6 @@ async function main() {
       emitPreToolUse("deny", "Read-only Workers cannot edit files or run shell commands that change files or state.", RULE.readOnlyWorker);
       return;
     }
-    const suppliedCwd = shellInput.workdir ?? shellInput.Cwd ?? event.cwd;
-    const callCwd = typeof suppliedCwd === "string" ? suppliedCwd : process.cwd();
     let jobPathMatcher;
     const isJobPath = (...values) => (jobPathMatcher ??= protectedJobPath(workers))(...values);
     const protectedWrite = isPatch
@@ -1990,7 +2059,7 @@ async function main() {
       return;
     }
     if (!decision && shellTool && !managerGoalCommand) {
-      [decision, reason, rule] = codexExecDispatch(shellCommand, workers, { ...event, cwd: callCwd });
+      [decision, reason, rule] = codexExecDispatch(readCodexExecCommand(shellCommand), workers, { ...event, cwd: callCwd });
     }
     if (!decision && isDelegateTask) {
       const input = isDict(args) ? args : {};
@@ -2014,12 +2083,12 @@ async function main() {
         }
       }
     } else if (!decision && (tool === "Agent" || tool === "Task")) {
-      const { subagent_type: subagentType, model, prompt } = isDict(args) ? args : {};
+      const { subagent_type: subagentType, model, prompt, isolation } = isDict(args) ? args : {};
       const usesNamed = !INHERITING_AGENT_TYPES.has(subagentType) && subagentType !== "fork";
       if (model && usesNamed) {
         [decision, reason, rule] = ["deny", MODEL_OVERRIDE, RULE.modelOverride];
       } else [decision, reason, rule] = workerDispatch(workers, event, {
-        model, named: usesNamed ? subagentType : undefined, brief: prompt, forceOpus: true,
+        model, named: usesNamed ? subagentType : undefined, brief: prompt, forceOpus: true, isolation,
       });
     } else if (!decision && isShell && !managerGoalCommand) {
       [reason, rule] = classifyBash(shellCommand, agy ? { cwd: dict(args).Cwd ?? event.cwd } : event, mainLoop);
