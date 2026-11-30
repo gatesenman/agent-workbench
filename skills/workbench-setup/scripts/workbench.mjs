@@ -1107,17 +1107,23 @@ export class Setup {
       const fields = line.trim().split(/\s+/).filter(Boolean);
       const last = fields[fields.length - 1];
       if (fields.length >= 2 && last.includes("/") && /^[a-z/]+$/.test(last)) {
-        // Entries carry routing prefixes (auto/, hub/wokey/, claude/); index every suffix.
+        // Preserve routing suffixes for Claude aliases. Codex routes require exact entries.
         const parts = fields[0].split("/");
         for (let i = 0; i < parts.length; i++) {
           const name = parts.slice(i).join("/");
+          if (i > 0 && /^(?:onsager\/)?codex\//.test(name)) continue;
           if (!catalog.has(name)) catalog.set(name, new Set());
           for (const effort of last.split("/")) catalog.get(name).add(effort);
         }
       }
     }
     for (const [name, [model, effort]] of Object.entries(targets)) {
-      const efforts = catalog.get(model);
+      let efforts = catalog.get(model);
+      if (efforts === undefined && model.startsWith("onsager/codex/")) {
+        efforts = catalog.get(model.slice("onsager/".length));
+      } else if (efforts === undefined && model.startsWith("codex/")) {
+        efforts = catalog.get("onsager/" + model);
+      }
       if (efforts === undefined) {
         console.error(`warning: ${name} tier model '${model}' is absent from magpie models claude`);
       } else if (!efforts.has(effort)) {
@@ -1575,6 +1581,7 @@ export class Setup {
           || (has(state, "created") && (!isDict(state.created) ||
             ["shared", "codex", "claude"].some((name) => typeof state.created[name] !== "boolean")))
           || typeof need(state, "version") !== "string"
+          || (has(state, "release") && typeof state.release !== "string")
           || typeof need(state, "template_hash") !== "string"
           || digest(Buffer.from(need(state, "block_text"), "utf8")) !== state.block_hash
           || typeof need(state, "import_added") !== "boolean"
@@ -1925,7 +1932,7 @@ export class Setup {
       const record = {
         workers_hash: workersBytes ? digest(workersBytes) : null,
         native: nativeRecord, hooks: hookRecord, codex_hooks: codexHookRecord, codex_trust: codexTrustRecord,
-        schema: 2, version: VERSION, template_hash: digest(template),
+        schema: 2, version: VERSION, release: RELEASE, template_hash: digest(template),
         personal_block: personalBlock !== null ? { hash: digest(personalBlock), text: personalBlock.toString("utf8") } : null,
         personal_files: [...(bundle && present(this.personalWorkers) ? ["workers.yml"] : []),
           ...(personalBlock !== null ? ["AGENTS.md"] : [])],
@@ -2075,6 +2082,7 @@ export class Setup {
     const workersStatus = workersDrift ? `${workersDrift} (${workersRecovery})` : state.workers_hash ? "applied" : "not installed";
     const report = {
       installed_version: state.version, available_version: VERSION,
+      installed_release: state.release ?? null, available_release: RELEASE,
       installed_template_hash: state.template_hash,
       available_template_hash: digest(template),
       native_settings: nativeStatus, hooks: hookStatus, codex_hooks: codexHookStatus,
