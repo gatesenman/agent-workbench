@@ -1172,7 +1172,10 @@ function appendDenial(host, tool, rule, role, cwd, eventModel) {
     const lane = project.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || "unknown";
     const hostModel = host === "claude" ? process.env.ANTHROPIC_MODEL : host === "codex" ? process.env.CODEX_MODEL : undefined;
     const model = [eventModel, process.env.T3CODE_MODEL, hostModel]
-      .find((value) => typeof value === "string" && value.trim())?.trim() ?? null;
+      .map((value) => typeof value === "string" ? value.trim() : "")
+      .find((value) => value && /^[A-Za-z0-9][A-Za-z0-9._:/@\[\]-]{0,127}$/.test(value)
+        && !value.includes("..") && !value.startsWith("/") && !value.startsWith("~")
+        && (value.match(/\//g)?.length ?? 0) <= 3) ?? null;
     const directory = path.join(policyStateDirectory(), "denials");
     fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
     const entry = { time, host, tool: typeof tool === "string" ? tool : "unknown", rule, role, lane, model };

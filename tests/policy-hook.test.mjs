@@ -259,10 +259,13 @@ describe("policy hook", () => {
     assert.equal(call("Edit", edit, worktree, "example/event-model", { T3CODE_MODEL: "example/env-model" }).permissionDecision, "deny");
     assert.equal(call("Edit", edit, "/workspace/ Plain_Checkout ", undefined,
       { ANTHROPIC_MODEL: " example/env-model " }).permissionDecision, "deny");
+    assert.equal(call("Edit", edit, "/workspace/Repo", "/home/private/user/model",
+      { T3CODE_MODEL: "", ANTHROPIC_MODEL: "" }).permissionDecision, "deny");
     assert.equal(call("Bash", { command: "echo private-command > /workspace/file" }, "/workspace/Repo").permissionDecision, "deny");
     assert.deepEqual(denialEntries(), [
       { host: "claude", tool: "Edit", rule: "manager-edit", role: "manager", lane: "example-repo", model: "example/event-model" },
       { host: "claude", tool: "Edit", rule: "manager-edit", role: "manager", lane: "plain-checkout", model: "example/env-model" },
+      { host: "claude", tool: "Edit", rule: "manager-edit", role: "manager", lane: "repo", model: null },
       { host: "claude", tool: "Bash", rule: "manager-shell-write", role: "manager", lane: "repo", model: null },
     ]);
   });
@@ -687,6 +690,7 @@ describe("policy hook", () => {
       }
       assert.match(call({ tool_name: "Edit", tool_input: { file_path: "notes.md" } }).permissionDecisionReason, /Manager work approval/);
     }
+    mapT3Sessions(env.T3CODE_HOME, observer, lineage, ["ambiguous-native"], "claudeAgent");
     mapT3Sessions(env.T3CODE_HOME, "other-observer-thread", lineage, ["ambiguous-native"], "claudeAgent");
     const ambiguous = (details) => invoke(JSON.stringify({ session_id: "ambiguous-native", ...details }),
       { ...env, T3CODE_THREAD_ID: observer });
@@ -2681,10 +2685,11 @@ describe("policy hook", () => {
       const lineage = { relationshipToParent: null };
       configureObservers(observer);
       mapCodexSessions(observer, lineage, ["observer-native", "legacy-observer-native"]);
+      mapCodexSessions(observer, lineage, ["ambiguous-native"]);
       mapCodexSessions(regular, lineage, ["regular-native"]);
       mapCodexSessions("other-observer-thread", lineage, ["ambiguous-native"]);
       const mismatchThread = "wrong-observer-thread";
-      writeEnrolment({ sessions: ["legacy-observer-native"], threads: [observer, regular] });
+      writeEnrolment({ sessions: ["legacy-observer-native", "missing-native", "ambiguous-native"], threads: [observer, regular] });
       for (const session of ["observer-native", "legacy-observer-native", "regular-native", "missing-native", "ambiguous-native"]) {
         prompt(session);
         const read = () => tool(session, "exec_command", { cmd: "pwd" });

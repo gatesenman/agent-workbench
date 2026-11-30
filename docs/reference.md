@@ -135,12 +135,12 @@ Each tool denial appends one JSON object to `<state root>/agent-workbench/denial
 | `tool` | Tool name |
 | `rule` | Stable denial identifier, for example `manager-work-limit`, `manager-shell-write`, or `schedule` |
 | `role` | `manager`, `worker`, or `unknown` |
-| `lane` | Normalized checkout slug derived from the working directory basename |
+| `lane` | Normalized checkout slug. New T3 worktree rows use the project directory name, which can differ from the `cwd` basename; other rows use the working directory basename |
 | `model` | Model ID as a string, or `null` when unavailable |
 
 Managers can use one-shot shell reads for GitHub status and CI logs within the five-call limit. Use `watch_pull_request` for waits. Claude Managers can redirect shell output to `/dev/null` and to literal absolute or `~/` paths in the Claude project memory directory.
 
-The file contains only these fields. Command text, tool arguments, full paths, and message content are excluded. Historical rows written by older versions retain their prior `lane` values (T3 thread IDs) and may omit `model`. A write error leaves the decision intact. A denial on an unenrolled top-level Codex session or Antigravity thread logs `unknown` and tells the session which ID to enrol.
+The file contains only these fields. Command text, tool arguments, full paths, and message content are excluded. Historical rows written by older versions retain their prior `lane` values (the T3 thread ID when set, or the `cwd` basename otherwise) and may omit `model`. A write error leaves the decision intact. A denial on an unenrolled top-level Codex session or Antigravity thread logs `unknown` and tells the session which ID to enrol.
 
 ### Enrol a native Codex Manager
 
