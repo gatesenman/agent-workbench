@@ -875,6 +875,9 @@ const CODEX_VALUE_FLAGS = new Set(["-c", "--config", "-s", "--sandbox", "-p", "-
   "--output-last-message", "--add-dir", "--enable", "--disable", "-a", "--ask-for-approval"]);
 const CODEX_SWITCHES = new Set(["--strict-config", "--skip-git-repo-check", "--ephemeral", "--json"]);
 const CODEX_INFO_FLAGS = new Set(["-h", "--help", "-V", "--version"]);
+const CODEX_BYPASS_FLAGS = new Set(["--dangerously-bypass-approvals-and-sandbox", "--full-auto"]);
+const CODEX_SANDBOXES = new Set(["read-only", "workspace-write"]);
+const CODEX_WORKSPACE_NETWORK = "sandbox_workspace_write.network_access=true";
 const CODEX_MCP_FEATURES = ["apps", "plugins", "skill_mcp_dependency_install"];
 const CODEX_DISABLE_MCP_SERVER = /^mcp_servers\.[A-Za-z0-9_-]+\.enabled=false$/;
 const CODEX_EXEC_SUBCOMMANDS = new Set(["resume", "fork", "review", "help"]);
@@ -899,8 +902,10 @@ function codexFlags(args, legacy) {
   let model;
   let cwd;
   let sandbox;
+  let sandboxConflict = false;
   let effort;
-  let danger = false;
+  let unsafeSandbox = false;
+  let workspaceNetwork = false;
   let clean = true;
   const disabled = [];
   let uncertain = false;
@@ -914,7 +919,7 @@ function codexFlags(args, legacy) {
     else if (arg === "-C" || arg === "--cd") cwd = args[++index] ?? "";
     else if (arg.startsWith("--cd=") || arg.startsWith("-C=")) cwd = arg.startsWith("--cd=") ? arg.slice(5) : arg.slice(3);
     else if (CODEX_INFO_FLAGS.has(arg)) info = true;
-    else if (!legacy && arg === "--dangerously-bypass-approvals-and-sandbox") danger = true;
+    else if (!legacy && CODEX_BYPASS_FLAGS.has(arg)) unsafeSandbox = true;
     else if (!CODEX_SWITCHES.has(arg)) {
       const equals = arg.indexOf("=");
       const flag = equals === -1 ? arg : arg.slice(0, equals);
@@ -925,26 +930,26 @@ function codexFlags(args, legacy) {
       const value = equals === -1 ? args[++index] : arg.slice(equals + 1);
       if (!value && !legacy) uncertain = true;
       if (flag === "-s" || flag === "--sandbox") {
-        danger ||= !legacy && value === "danger-full-access";
-        uncertain ||= !legacy && sandbox !== undefined && sandbox !== value;
+        unsafeSandbox ||= !legacy && !CODEX_SANDBOXES.has(value);
+        sandboxConflict ||= !legacy && sandbox !== undefined && sandbox !== value;
         sandbox = value;
       } else if (flag === "-c" || flag === "--config") {
-        const [, key, raw] = /^\s*([\w.]+)\s*=\s*(.*?)\s*$/.exec(value ?? "") ?? [];
-        const setting = raw?.replace(/^(["'])(.*)\1$/, "$2");
-        if (key === "model_reasoning_effort") {
-          effort = setting;
+        const raw = value ?? "";
+        const keyPart = raw.split("=", 1)[0].trim();
+        if (!legacy && raw === CODEX_WORKSPACE_NETWORK) workspaceNetwork = true;
+        else if (!legacy && (keyPart.includes("\\") || keyPart.split(".").some((segment) =>
+          /^(sandbox|approval)/i.test(segment.trim().replace(/^["']+|["']+$/g, "").trim())))) unsafeSandbox = true;
+        if (keyPart === "model_reasoning_effort") {
+          effort = raw.slice(raw.indexOf("=") + 1).trim().replace(/^(["'])(.*)\1$/, "$2");
           clean &&= CODEX_EFFORTS.includes(effort);
-        } else if (!CODEX_DISABLE_MCP_SERVER.test(value ?? "")) {
-          danger ||= !legacy && ["sandbox_mode", "sandbox.mode"].includes(key) &&
-            /^(?:danger-full-access|'danger-full-access'|"danger-full-access")(?:\s*#.*)?$/.test(raw ?? "");
-          clean = false;
-        }
+        } else clean &&= CODEX_DISABLE_MCP_SERVER.test(raw);
       } else if (flag === "--disable" && CODEX_MCP_FEATURES.includes(value)) {
         disabled.push(value);
       } else clean = false; // Profiles, feature overrides, and output paths can change execution.
     }
   }
-  return { model, cwd, sandbox, effort, danger, clean, disabled, uncertain, info, rest: args.slice(index) };
+  return { model, cwd, sandbox, sandboxConflict, effort, unsafeSandbox, workspaceNetwork,
+    clean, disabled, uncertain, info, rest: args.slice(index) };
 }
 
 function readCodexExec(tokens, legacy) {
@@ -960,21 +965,25 @@ function readCodexExec(tokens, legacy) {
   }
   const root = codexFlags(args, legacy);
   if (!isExec(root.rest[0])) {
-    return root.uncertain && args.some(isExec) ? { uncertain: true, danger: root.danger } : undefined;
+    return (root.uncertain || root.unsafeSandbox) && args.some(isExec)
+      ? { uncertain: true, unsafeSandbox: root.unsafeSandbox } : undefined;
   }
   const child = codexFlags(root.rest.slice(1), legacy);
   const prompt = child.rest[0] === "--" ? child.rest.slice(1) : child.rest;
   const literal = cdPrefix ? words.slice(3) : words;
   const timeout = ["timeout", "/usr/bin/timeout"].includes(literal[0]) && TIMEOUT_DURATION.test(literal[1] ?? "");
   const direct = ["codex", "/usr/bin/codex", "/usr/local/bin/codex"].includes(literal[timeout ? 2 : 0]);
-  const mcpFeaturesDisabled = CODEX_MCP_FEATURES.every((feature) => root.disabled.includes(feature) || child.disabled.includes(feature));
+  const mcpFeaturesDisabled = CODEX_MCP_FEATURES.every((feature) => child.disabled.includes(feature));
+  const sandbox = child.sandbox ?? root.sandbox;
+  const sandboxConflict = !legacy && (root.sandboxConflict || child.sandboxConflict ||
+    root.sandbox !== undefined && child.sandbox !== undefined && root.sandbox !== child.sandbox);
   return { model: child.model ?? root.model, brief: prompt[0], cliCwd: child.cwd ?? root.cwd,
     shellCwd: cdPrefix ? words[1] : undefined, info: root.info || child.info,
-    sandbox: child.sandbox ?? root.sandbox, effort: child.effort ?? root.effort,
-    danger: root.danger || child.danger,
-    clean: direct && mcpFeaturesDisabled && root.clean && child.clean && (!cdPrefix || !words[1].startsWith("-")),
+    sandbox, effort: child.effort ?? root.effort,
+    unsafeSandbox: root.unsafeSandbox || child.unsafeSandbox || sandboxConflict ||
+      ((root.workspaceNetwork || child.workspaceNetwork) && sandbox !== "workspace-write"),
+    clean: direct && args[0] === "exec" && mcpFeaturesDisabled && child.clean && (!cdPrefix || !words[1].startsWith("-")),
     uncertain: root.uncertain || child.uncertain || prompt.length > 1 ||
-      (!legacy && root.sandbox !== undefined && child.sandbox !== undefined && root.sandbox !== child.sandbox) ||
       (cdPrefix && words[2] !== "&&") || tokens.slice(offset).some(({ operator }) => operator) };
 }
 
@@ -1020,7 +1029,8 @@ function readCodexExecCommand(command, legacy) {
 
 function codexExecDispatch(call, workers, event, legacy = false) {
   if (!call) return [];
-  if (call.danger) return ["deny", "Codex Workers cannot use danger-full-access. Set --sandbox to read-only or workspace-write.", RULE.workerSandbox];
+  if (call.unsafeSandbox) return ["deny", "Codex exec sandbox policy denies unsafe sandbox or approval flags. " +
+    "Use --sandbox read-only or workspace-write. The network override requires explicit workspace-write.", RULE.workerSandbox];
   const ambiguous = ["deny", CODEX_EXEC_EXPLICIT_MODEL, RULE.inheritedModel];
   if (call.uncertain) return ambiguous;
   if (call.info) return [];
@@ -1883,7 +1893,7 @@ async function main() {
       await readOnlyWorker(workers, event, agy, agyManager, agyThread);
     const codexCall = shellTool ? readCodexExecCommand(shellCommand, legacyCodex) : undefined;
     const shellEvent = { ...event, cwd: callCwd };
-    if (codexCall?.danger) {
+    if (codexCall?.unsafeSandbox) {
       emitPreToolUse(...codexExecDispatch(codexCall, workers, shellEvent));
       return;
     }

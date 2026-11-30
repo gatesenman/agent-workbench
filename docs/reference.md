@@ -88,6 +88,8 @@ For Codex Luna review or research, use `codex exec -m gpt-6-luna -s read-only --
 
 User-configured MCP servers can run outside the shell sandbox. Disable each enabled server with `-c mcp_servers.<name>.enabled=false` or in `~/.codex/config.toml`. Bare `codex` and `timeout` resolve through the Manager's `PATH`. The exemption excludes custom and relative executable paths. Pass pre-fetched refs or a PR diff using a single-quoted positional brief or a literal `<<'EOF'` heredoc with `-`. Each invocation counts toward the Manager's five-call limit. [Codex Workers through the CLI](../skills/orchestrate-harnesses/references/codex-workers.md)
 
+The Manager exemption requires zero flags before `exec` and explicit `-s read-only` plus all three `--disable` flags after it. The Codex dispatch hook denies `--dangerously-bypass-approvals-and-sandbox`, `--full-auto`, sandbox values other than `read-only` or `workspace-write`, and config keys with segments starting with `sandbox` or `approval`. The exact config token `sandbox_workspace_write.network_access=true` is allowed with explicit `-s workspace-write` and no conflicting sandbox flags.
+
 Antigravity's read-only tiers continue to use hook-checked `run_command` until T3 adds native read-only sandboxing for `delegate_task`. [pingdotgg/t3code#46115](https://github.com/pingdotgg/t3code/issues/46115)
 
 The `PreToolUse` hook denies the native edit tools listed below and shell calls recognized by the same write classifier used for unapproved Managers. Ordinary reads such as `git status`, `git show`, `git log`, `cat`, `grep`, and `gh pr view` remain available under the existing shell rules. Manager work approval and the Manager's memory exception do not grant write access to a read-only Worker.

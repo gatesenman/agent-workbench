@@ -196,6 +196,13 @@ describe("policy hook", () => {
     `cd . && timeout 60 /usr/local/bin/codex exec -C . --model=gpt-6.2-sol --sandbox=read-only ${disableCodexMcpFeatures} -c model_reasoning_effort=medium --config=mcp_servers.sample-two.enabled=false 'Review.'`,
     `codex exec -m gpt-6-luna -s=read-only ${disableCodexMcpFeatures} - <<'BRIEF'\nrm sample; git push > example\n$(literal)\nBRIEF\n`,
   ];
+  const ordinaryCodexCommands = [
+    "codex --disable apps exec -m gpt-6-luna -s read-only --disable plugins --disable skill_mcp_dependency_install 'Review.'",
+    `codex -s read-only exec -m gpt-6-luna ${disableCodexMcpFeatures} 'Review.'`,
+    "codex exec -m gpt-6-luna -s workspace-write 'Review.'",
+    "codex exec -m gpt-6-luna -s workspace-write -c sandbox_workspace_write.network_access=true 'Review.'",
+    "codex -c sandbox_workspace_write.network_access=true exec -m gpt-6-luna --sandbox=workspace-write 'Review.'",
+  ];
 
   function configureBrowser(extra = "") {
     const overlay = path.join(directory, "browser-workers.yml");
@@ -1688,15 +1695,41 @@ describe("policy hook", () => {
     assert.equal(expanding.permissionDecision, "deny");
   });
 
-  test("codex exec denies danger-full-access and enforces the configured Sol effort", () => {
+  test("codex exec denies unsafe sandbox and approval flags", () => {
     const shell = (command) => invoke(JSON.stringify({ tool_name: "Bash", tool_input: { command } }));
-    for (const sandbox of ["-s danger-full-access", "-s=danger-full-access", "--sandbox danger-full-access",
-      "--sandbox=danger-full-access", "-s danger-full-access -s read-only", "-c sandbox_mode=danger-full-access",
-      `'--config=sandbox_mode="danger-full-access"'`, `--config "sandbox.mode='danger-full-access'"`,
-      "--dangerously-bypass-approvals-and-sandbox"]) {
-      const command = `codex exec -m gpt-6-luna ${sandbox} 'Review.'`;
-      assert.match(shell(command).permissionDecisionReason, /cannot use danger-full-access/, command);
+    for (const flags of [
+      "--dangerously-bypass-approvals-and-sandbox", "--full-auto",
+      "-s danger-full-access", "-s=danger-full-access", "--sandbox danger-full-access",
+      "--sandbox=danger-full-access", "-s danger-full-access -s read-only", "-s custom", "--sandbox=", "-s ''",
+      "-s workspace-write -s read-only",
+      "-c sandbox_mode=danger-full-access", `'--config=sandbox_mode="danger-full-access"'`,
+      `--config "'sandbox'.mode='danger-full-access'"`,
+      String.raw`-c 'sandbox_mode="\u0064anger-full-access"'`,
+      String.raw`-c '"\u0073andbox_mode"="danger-full-access"'`,
+      "-c sandbox_mode=read-only", "-c approval_policy=never", "-c approvals_reviewer=auto",
+      "-c=approval_policy=never",
+      "-c profiles.p.sandbox_mode=danger-full-access", `--config '"profiles"."p"."Approval_policy"=never'`,
+      "-c sandbox_workspace_write.network_access=true",
+      "-s read-only -c sandbox_workspace_write.network_access=true",
+      "-s workspace-write -c 'sandbox_workspace_write.network_access = true'",
+      "-s read-only -s workspace-write -c sandbox_workspace_write.network_access=true",
+    ]) {
+      const command = `codex exec -m gpt-6-luna ${flags} 'Review.'`;
+      assert.match(shell(command).permissionDecisionReason, /Codex exec sandbox policy/, command);
     }
+    for (const command of [
+      "codex --full-auto exec -m gpt-6-luna 'Review.'",
+      "codex -s custom exec -s read-only -m gpt-6-luna 'Review.'",
+      "codex --config=approval_policy=never exec -m gpt-6-luna 'Review.'",
+      "codex -s workspace-write exec -s read-only -c sandbox_workspace_write.network_access=true -m gpt-6-luna 'Review.'",
+      "codex -s read-only exec -s workspace-write -c sandbox_workspace_write.network_access=true -m gpt-6-luna 'Review.'",
+    ]) {
+      assert.match(shell(command).permissionDecisionReason, /Codex exec sandbox policy/, command);
+    }
+  });
+
+  test("codex exec enforces the configured Sol effort", () => {
+    const shell = (command) => invoke(JSON.stringify({ tool_name: "Bash", tool_input: { command } }));
     for (const flags of ["", "-c model_reasoning_effort=low",
       "--config model_reasoning_effort=medium --config=model_reasoning_effort=low"]) {
       const command = `codex exec -m gpt-6.2-sol -s read-only ${flags} 'Review.'`;
@@ -1710,6 +1743,12 @@ describe("policy hook", () => {
     for (const command of readOnlyCodexCommands) assert.equal(call(command), null, command);
     for (let i = 0; i < 2; i++) assert.equal(call("git status"), null);
     assert.match(call(readOnlyCodexCommands[0]).permissionDecisionReason, /sixth counted work call/);
+  });
+
+  test("Claude Managers can use ordinary Codex dispatches within the work limit", () => {
+    const call = (command) => browserCall("manager-ordinary-codex", "Bash", { command }, { cwd: directory });
+    for (const command of ordinaryCodexCommands) assert.equal(call(command), null, command);
+    assert.match(call(ordinaryCodexCommands[0]).permissionDecisionReason, /sixth counted work call/);
   });
 
   test("codex exec resolves the Worker ladder from the declared working directory", () => {
@@ -3043,10 +3082,12 @@ describe("policy hook", () => {
 
       const base = `codex exec -m gpt-6-luna -s read-only ${disableCodexMcpFeatures}`;
       for (const flags of ["--sandbox=danger-full-access", "-c sandbox_mode=danger-full-access",
-        `'--config=sandbox_mode="danger-full-access"'`, "--dangerously-bypass-approvals-and-sandbox"]) {
-        assert.match(run(`codex exec -m gpt-6-luna ${flags} 'Review.'`).permissionDecisionReason, /cannot use danger-full-access/);
+        `'--config=sandbox_mode="danger-full-access"'`, "--dangerously-bypass-approvals-and-sandbox",
+        "--full-auto", "-c approval_policy=never"]) {
+        assert.match(run(`codex exec -m gpt-6-luna ${flags} 'Review.'`).permissionDecisionReason, /Codex exec sandbox policy/);
       }
       for (const command of [
+        ...ordinaryCodexCommands,
         "codex exec -m gpt-6-luna 'Review.'",
         "codex exec -m gpt-6-luna -s read-only 'Review.'",
         `${base} --ignore-user-config 'Review.'`,
@@ -3059,13 +3100,11 @@ describe("policy hook", () => {
         `${base} 'Review.' && pwd`,
         `${base} 'Review.' > output`,
         `${base} -o output 'Review.'`,
-        `${base} -c approval_policy=never 'Review.'`,
         `${base} -c model_reasoning_effort=unknown 'Review.'`,
         `${base} -c mcp_servers.sample.enabled=true 'Review.'`,
         `${base} -c 'mcp_servers.sample.enabled="false"' 'Review.'`,
         `${base} -c mcp_servers.sample.child.enabled=false 'Review.'`,
         `${base} -c mcp_servers.sample.command=other 'Review.'`,
-        `${base} -c sandbox_mode=workspace-write 'Review.'`,
         `${base} --unknown 'Review.'`,
         `${base} "$(pwd)"`,
         `${base} "$PROMPT"`,

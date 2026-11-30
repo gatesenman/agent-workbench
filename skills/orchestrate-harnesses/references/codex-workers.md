@@ -25,9 +25,11 @@ EOF
 
 Use a single-quoted positional brief or a terminal heredoc with a single-quoted delimiter and `-` as the prompt argument. The quoted delimiter keeps shell syntax in the brief literal. A verified invocation uses one of the Manager's five work calls. It can include a literal leading `cd <dir> &&`, `timeout <duration>`, or `-C <dir>`. Bare `codex` and `timeout` resolve through the Manager's `PATH`. Custom and relative executable paths fall outside the exemption.
 
-The exemption accepts `-c` or `--config` for a valid `model_reasoning_effort` or a server's literal `enabled=false` override. Shell expansions, additional commands, output redirects, and `-o <file>` fall outside the exemption.
+The Manager exemption requires `codex exec` with zero flags before `exec` and explicit `-s read-only` plus all three `--disable` flags after it. The exemption accepts `-c` or `--config` for a valid `model_reasoning_effort` or a server's literal `enabled=false` override. Shell expansions, additional commands, output redirects, and `-o <file>` fall outside the exemption.
 
-For authorized write work, `-s workspace-write` accepts `-o <file>` to save the final message. Add `-c sandbox_workspace_write.network_access=true` only when the brief authorizes network work such as `git push` or `gh`. The Codex dispatch hook denies `danger-full-access` on the paths covered by its sandbox check. If the sandbox cannot start, report the gap.
+For authorized write work, `-s workspace-write` accepts `-o <file>` to save the final message. Add `-c sandbox_workspace_write.network_access=true` only when the brief authorizes network work such as `git push` or `gh`.
+
+The Codex dispatch hook denies `--dangerously-bypass-approvals-and-sandbox`, `--full-auto`, and sandbox values other than `read-only` or `workspace-write`. The hook also denies `-c` or `--config` keys with segments starting with `sandbox` or `approval`. The exception is the exact token `sandbox_workspace_write.network_access=true` with explicit `-s workspace-write` and no conflicting sandbox flags. If the sandbox cannot start, report the gap.
 
 Launch as a tracked background command so exit signals completion. Verify the process and final message before reporting a Worker as running or finished. Honor the configured tier weekly brake. Fresh usage at or above it blocks that tier; 100 means block once the weekly allowance is used. Use [Magpie quota guidance](magpie.md) when installed; unknown or stale readings need an explicit bounded Manager exception. Never read credentials to obtain usage.
 
