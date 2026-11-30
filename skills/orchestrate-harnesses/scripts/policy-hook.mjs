@@ -1190,11 +1190,11 @@ async function isObserverThread(workers, event, thread, sessionDriver) {
     const { config } = selectWorkerProfile(JSON.parse(fs.readFileSync(workers, "utf8")), event);
     const threads = config.policy.observer_threads;
     if (!Array.isArray(threads) || !threads.length) return false;
-    if (thread) return threads.includes(thread);
     if (sessionDriver) {
       const row = await t3Thread(event.session_id, { sessionDriver });
-      return topLevelT3Thread(row) && threads.includes(row.threadId);
+      return topLevelT3Thread(row) && (!thread || thread === row.threadId) && threads.includes(row.threadId);
     }
+    if (thread) return threads.includes(thread);
   } catch {
     // Missing or unreadable policy leaves the counted-work limit in effect.
   }
@@ -1869,7 +1869,7 @@ async function main() {
         !isStartupSkillRead(tool, args, typeof event.cwd === "string" && event.cwd ? event.cwd : process.cwd(), host) &&
         !isScheduleTask && !COUNT_EXEMPT.test(codex ? canonicalTool : tool) &&
         !OBSERVATION_COUNT_EXEMPT.test(tool) && !isLocalWakeup && (!agyManagementTool || agyManagementWrite) &&
-        !await isObserverThread(workers, event, codexThread?.threadId ?? thread, agy ? undefined : codex ? "codex" : "claudeAgent")) {
+        !await isObserverThread(workers, event, thread, agy ? undefined : codex ? "codex" : "claudeAgent")) {
       try {
         managerState = updateManagerState(stateFile, (current) => current.turn !== managerState.turn
           ? current : { ...current, count: current.count + 1 });

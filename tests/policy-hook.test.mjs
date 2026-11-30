@@ -664,19 +664,19 @@ describe("policy hook", () => {
     assert.match(sixth.permissionDecisionReason, /sixth counted work call \(Read\)/);
   });
 
-  test("Claude observer threads skip only the work count using T3 identity or a native session", () => {
+  test("Claude observer threads require a matching native session mapping", () => {
     const observer = "observer-thread";
     configureObservers(observer);
     const env = { ...t3Env(), NODE_OPTIONS: "--disable-warning=ExperimentalWarning" };
     const lineage = { relationshipToParent: null };
     mapT3Sessions(env.T3CODE_HOME, observer, lineage, ["observer-native"], "claudeAgent");
-    mapT3Sessions(env.T3CODE_HOME, "other-driver-thread", lineage, ["observer-native"], "codex");
-    for (const [session_id, thread] of [["observer-env", ` ${observer} `], ["observer-native", ""], ["regular-native", ""]]) {
+    mapT3Sessions(env.T3CODE_HOME, "regular-thread", lineage, ["regular-native"], "claudeAgent");
+    for (const [session_id, thread] of [["observer-native", ""], ["regular-native", observer], ["missing-native", observer]]) {
       const call = (details) => invoke(JSON.stringify({ session_id, ...details }), { ...env, T3CODE_THREAD_ID: thread });
       call({ hook_event_name: "UserPromptSubmit", prompt: "Inspect the workspace." });
       const read = () => call({ tool_name: "Read" });
       for (let index = 0; index < 5; index++) assert.equal(read(), null);
-      if (session_id === "regular-native") {
+      if (session_id !== "observer-native") {
         assert.match(read().permissionDecisionReason, /sixth counted work call/);
         continue;
       }
@@ -687,6 +687,12 @@ describe("policy hook", () => {
       }
       assert.match(call({ tool_name: "Edit", tool_input: { file_path: "notes.md" } }).permissionDecisionReason, /Manager work approval/);
     }
+    mapT3Sessions(env.T3CODE_HOME, "other-observer-thread", lineage, ["ambiguous-native"], "claudeAgent");
+    const ambiguous = (details) => invoke(JSON.stringify({ session_id: "ambiguous-native", ...details }),
+      { ...env, T3CODE_THREAD_ID: observer });
+    ambiguous({ hook_event_name: "UserPromptSubmit", prompt: "Inspect." });
+    for (let index = 0; index < 5; index++) assert.equal(ambiguous({ tool_name: "Read" }), null);
+    assert.match(ambiguous({ tool_name: "Read" }).permissionDecisionReason, /sixth counted work call/);
   });
 
   test("manager observation reads do not use the five-call work allowance", () => {
@@ -2669,19 +2675,21 @@ describe("policy hook", () => {
       assert.match(tool("lifecycle", "Read").permissionDecisionReason, /sixth counted work call/);
     });
 
-    test("Codex resolves enrolled observer threads by native session or T3 identity", () => {
+    test("Codex observer sessions require a matching native session mapping", () => {
       const observer = "observer-thread";
       const regular = "regular-thread";
       const lineage = { relationshipToParent: null };
       configureObservers(observer);
       mapCodexSessions(observer, lineage, ["observer-native", "legacy-observer-native"]);
       mapCodexSessions(regular, lineage, ["regular-native"]);
-      writeEnrolment({ sessions: ["legacy-observer-native", "observer-env"], threads: [observer, regular] });
-      for (const session of ["observer-native", "legacy-observer-native", "regular-native"]) {
+      mapCodexSessions("other-observer-thread", lineage, ["ambiguous-native"]);
+      const mismatchThread = "wrong-observer-thread";
+      writeEnrolment({ sessions: ["legacy-observer-native"], threads: [observer, regular] });
+      for (const session of ["observer-native", "legacy-observer-native", "regular-native", "missing-native", "ambiguous-native"]) {
         prompt(session);
         const read = () => tool(session, "exec_command", { cmd: "pwd" });
         for (let index = 0; index < 5; index++) assert.equal(read(), null);
-        if (session === "regular-native") {
+        if (!new Set(["observer-native", "legacy-observer-native"]).has(session)) {
           assert.match(read().permissionDecisionReason, /sixth counted work call/);
           continue;
         }
@@ -2690,9 +2698,18 @@ describe("policy hook", () => {
         assert.match(bash(session, "git worktree add task main").permissionDecisionReason, /local main branch is protected/);
         assert.match(bash(session, "while true; do sleep 1; done").permissionDecisionReason, /Sleep loops are disabled/);
       }
-      const native = (hook, details) => event(hook, "observer-env", details, { T3CODE_THREAD_ID: observer });
-      native("UserPromptSubmit", { prompt: "Inspect the workspace." });
-      for (let index = 0; index < 6; index++) assert.equal(native("PreToolUse", { tool_name: "Read" }), null);
+      for (const session of ["missing-native", "regular-native", "ambiguous-native"]) {
+        prompt(session);
+        const stale = () => event("PreToolUse", session, { tool_name: "Read" }, { T3CODE_THREAD_ID: observer });
+        for (let index = 0; index < 5; index++) assert.equal(stale(), null);
+        assert.match(stale().permissionDecisionReason, /sixth counted work call/);
+      }
+      prompt("observer-native");
+      const mismatch = () => event("PreToolUse", "observer-native", {
+        tool_name: "exec_command", tool_input: { cmd: "pwd" },
+      }, { T3CODE_THREAD_ID: mismatchThread });
+      for (let index = 0; index < 5; index++) assert.equal(mismatch(), null);
+      assert.match(mismatch().permissionDecisionReason, /sixth counted work call/);
     });
 
     test("enrolled Codex Managers count apply_patch even when the patch is denied", () => {
