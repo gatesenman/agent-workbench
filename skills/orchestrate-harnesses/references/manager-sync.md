@@ -144,7 +144,7 @@ State-of-work: open PRs <#n@sha>, ...; holds none | <item>; next action <one lin
 
 ### Idle compaction
 
-The Infra `lane-freshness` job is the sole idle `/compact` sender. It may send once per idle period to an enrolled Manager only when all of these conditions hold.
+The Infra `lane-freshness` job is the sole idle `/compact` sender. It may send once per idle period to an enrolled Codex, Claude Code, or Antigravity Manager only when all of these conditions hold.
 
 - The Manager has been idle for at least 30 minutes.
 - The latest known context size for that session is above 100,000 tokens and the reading is current.
