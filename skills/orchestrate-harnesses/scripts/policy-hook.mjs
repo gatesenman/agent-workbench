@@ -592,6 +592,7 @@ function lastAssistantText(event) {
 }
 
 function normalizeModel(model) {
+  if (/^[A-Za-z]:[/\\]/.test(model) || model.includes("\\")) return null;
   return model.replace(/\[1m\]$/, "").split("/").at(-1).replace(/^auto-/, "");
 }
 
@@ -613,7 +614,7 @@ function postToolModelContext(workers, event) {
     const expected = alias ? process.env[`ANTHROPIC_DEFAULT_${configured.toUpperCase()}_MODEL`]?.trim() || null : configured;
     if (launched) {
       const model = response.resolvedModel;
-      if (typeof model !== "string" || !model || model === expected) return null;
+      if (typeof model !== "string" || !model || normalizeModel(model) === null || model === expected) return null;
       if (expected === null) return `The ${agentType} Worker launched with resolved model ${model}.`;
       return `The ${agentType} Worker expected ${expected} but launched with resolved model ${model}; report the resolved model.`;
     }
@@ -635,10 +636,11 @@ function postToolModelContext(workers, event) {
       try {
         const entry = JSON.parse(line);
         if (isDict(entry) && entry.type === "assistant" && isDict(entry.message) &&
-            typeof entry.message.model === "string") models.add(entry.message.model);
+            typeof entry.message.model === "string" && normalizeModel(entry.message.model) !== null) models.add(entry.message.model);
       } catch {}
     }
-    const actual = [...new Set([response.resolvedModel, ...models].filter((model) => typeof model === "string"))];
+    const actual = [...new Set([response.resolvedModel, ...models].filter((model) =>
+      typeof model === "string" && normalizeModel(model) !== null))];
     if (expected === null) return actual.length ? `The ${agentType} Worker reported model(s) ${actual.join(", ")}.` : null;
     const mismatches = [];
     if (response.resolvedModel !== expected) mismatches.push(response.resolvedModel ?? "unknown requested model");

@@ -126,12 +126,14 @@ describe("policy hook", () => {
       db.exec(`
         CREATE TABLE IF NOT EXISTS orchestration_v2_projection_threads (thread_id TEXT PRIMARY KEY, payload_json TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS orchestration_v2_projection_provider_threads (
-          thread_id TEXT NOT NULL, driver TEXT NOT NULL, owner_node_id TEXT, payload_json TEXT NOT NULL
+          provider_thread_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, driver TEXT NOT NULL, owner_node_id TEXT, payload_json TEXT NOT NULL
         );
       `);
-      db.prepare("INSERT INTO orchestration_v2_projection_threads VALUES (?, ?)").run(thread, JSON.stringify({ lineage }));
-      const insert = db.prepare("INSERT INTO orchestration_v2_projection_provider_threads VALUES (?, ?, ?, ?)");
-      for (const nativeId of sessions) insert.run(thread, driver, ownerNodeId, JSON.stringify({ nativeThreadRef: { nativeId } }));
+      db.prepare("INSERT OR IGNORE INTO orchestration_v2_projection_threads VALUES (?, ?)").run(thread, JSON.stringify({ lineage }));
+      const insert = db.prepare("INSERT INTO orchestration_v2_projection_provider_threads VALUES (?, ?, ?, ?, ?)");
+      for (const nativeId of sessions) {
+        insert.run(`${thread}:${driver}:${nativeId}`, thread, driver, ownerNodeId, JSON.stringify({ nativeThreadRef: { nativeId } }));
+      }
     } finally {
       db.close();
     }
@@ -554,6 +556,7 @@ describe("policy hook", () => {
     assert.equal(invokePost("standard", route, ["general"], env), null);
     assert.match(invokePost("standard", route, ["other"], env).additionalContext,
       /expected gateway\/general but ran on gateway\/general, other/);
+    assert.equal(invokePost("standard", route, ["C:/Users/alice/model.json"], env), null);
     assert.equal(invokePost("standard", route, [route], {}).additionalContext,
       "The standard Worker reported model(s) gateway/general.");
     fs.rmSync(workerTranscript);
