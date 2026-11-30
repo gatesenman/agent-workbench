@@ -876,6 +876,7 @@ const CODEX_VALUE_FLAGS = new Set(["-c", "--config", "-s", "--sandbox", "-p", "-
 const CODEX_SWITCHES = new Set(["--strict-config", "--skip-git-repo-check", "--ephemeral", "--json"]);
 const CODEX_INFO_FLAGS = new Set(["-h", "--help", "-V", "--version"]);
 const CODEX_MCP_FEATURES = ["apps", "plugins", "skill_mcp_dependency_install"];
+const CODEX_DISABLE_MCP_SERVER = /^mcp_servers\.[A-Za-z0-9_-]+\.enabled=false$/;
 const CODEX_EXEC_SUBCOMMANDS = new Set(["resume", "fork", "review", "help"]);
 // A conservative subset of shell syntax. Quotes may contain brief text, but
 // only single quotes may contain shell expansions or line breaks.
@@ -901,7 +902,6 @@ function codexFlags(args, legacy) {
   let effort;
   let danger = false;
   let clean = true;
-  let ignoreUserConfig = false;
   const disabled = [];
   let uncertain = false;
   let info = false;
@@ -914,7 +914,6 @@ function codexFlags(args, legacy) {
     else if (arg === "-C" || arg === "--cd") cwd = args[++index] ?? "";
     else if (arg.startsWith("--cd=") || arg.startsWith("-C=")) cwd = arg.startsWith("--cd=") ? arg.slice(5) : arg.slice(3);
     else if (CODEX_INFO_FLAGS.has(arg)) info = true;
-    else if (!legacy && arg === "--ignore-user-config") ignoreUserConfig = true;
     else if (!legacy && arg === "--dangerously-bypass-approvals-and-sandbox") danger = true;
     else if (!CODEX_SWITCHES.has(arg)) {
       const equals = arg.indexOf("=");
@@ -932,8 +931,10 @@ function codexFlags(args, legacy) {
       } else if (flag === "-c" || flag === "--config") {
         const [, key, raw] = /^\s*([\w.]+)\s*=\s*(.*?)\s*$/.exec(value ?? "") ?? [];
         const setting = raw?.replace(/^(["'])(.*)\1$/, "$2");
-        if (key === "model_reasoning_effort") effort = setting;
-        else {
+        if (key === "model_reasoning_effort") {
+          effort = setting;
+          clean &&= CODEX_EFFORTS.includes(effort);
+        } else if (!CODEX_DISABLE_MCP_SERVER.test(value ?? "")) {
           danger ||= !legacy && ["sandbox_mode", "sandbox.mode"].includes(key) &&
             /^(?:danger-full-access|'danger-full-access'|"danger-full-access")(?:\s*#.*)?$/.test(raw ?? "");
           clean = false;
@@ -943,7 +944,7 @@ function codexFlags(args, legacy) {
       } else clean = false; // Profiles, feature overrides, and output paths can change execution.
     }
   }
-  return { model, cwd, sandbox, effort, danger, clean, ignoreUserConfig, disabled, uncertain, info, rest: args.slice(index) };
+  return { model, cwd, sandbox, effort, danger, clean, disabled, uncertain, info, rest: args.slice(index) };
 }
 
 function readCodexExec(tokens, legacy) {
@@ -966,13 +967,12 @@ function readCodexExec(tokens, legacy) {
   const literal = cdPrefix ? words.slice(3) : words;
   const timeout = ["timeout", "/usr/bin/timeout"].includes(literal[0]) && TIMEOUT_DURATION.test(literal[1] ?? "");
   const direct = ["codex", "/usr/bin/codex", "/usr/local/bin/codex"].includes(literal[timeout ? 2 : 0]);
-  const withoutMcp = (root.ignoreUserConfig || child.ignoreUserConfig) &&
-    CODEX_MCP_FEATURES.every((feature) => root.disabled.includes(feature) || child.disabled.includes(feature));
+  const mcpFeaturesDisabled = CODEX_MCP_FEATURES.every((feature) => root.disabled.includes(feature) || child.disabled.includes(feature));
   return { model: child.model ?? root.model, brief: prompt[0], cliCwd: child.cwd ?? root.cwd,
     shellCwd: cdPrefix ? words[1] : undefined, info: root.info || child.info,
     sandbox: child.sandbox ?? root.sandbox, effort: child.effort ?? root.effort,
     danger: root.danger || child.danger,
-    clean: direct && withoutMcp && root.clean && child.clean && (!cdPrefix || !words[1].startsWith("-")),
+    clean: direct && mcpFeaturesDisabled && root.clean && child.clean && (!cdPrefix || !words[1].startsWith("-")),
     uncertain: root.uncertain || child.uncertain || prompt.length > 1 ||
       (!legacy && root.sandbox !== undefined && child.sandbox !== undefined && root.sandbox !== child.sandbox) ||
       (cdPrefix && words[2] !== "&&") || tokens.slice(offset).some(({ operator }) => operator) };

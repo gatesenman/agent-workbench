@@ -10,18 +10,22 @@ For Sol, pass `-c model_reasoning_effort=medium` for the shipped tier. The hook 
 
 For `codex exec`, put `-m <model>` or `--model=<model>` before the positional brief or heredoc. Use a literal model ID. For an off-ladder model, put the approval line in the brief.
 
-For read-only review or research with Luna or Sol, select `-s read-only`. On Linux, Codex's kernel sandbox gives the Worker's shell processes read-only mounts and disables their network access. Give the Worker pre-fetched Git refs or paste the PR diff in the brief. Use `--ignore-user-config` to skip user-configured MCP servers and provider settings. Disable the app, plugin, and skill sources of MCP tools as shown below. Codex still applies administrator-managed settings.
+For read-only review or research with Luna or Sol, select `-s read-only`. On Linux, Codex's kernel sandbox gives the Worker's shell processes read-only mounts and disables their network access. The three `--disable` flags below turn off apps and connectors, plugins, and automatic skill MCP installation while preserving provider settings and hook trust in the user config. Give the Worker pre-fetched Git refs or paste the PR diff in the brief.
+
+User-configured `[mcp_servers.<name>]` in `~/.codex/config.toml` can run outside the shell sandbox. Disable each enabled server with `-c mcp_servers.<name>.enabled=false` or turn it off in the config. For a name containing a literal dot, turn it off in the config because Codex splits CLI override keys at dots. The hook checks override syntax. Check which servers are enabled before dispatching.
 
 ~~~sh
-timeout 60 codex exec -m gpt-6-luna -s read-only --ignore-user-config --disable apps --disable plugins --disable skill_mcp_dependency_install 'Review the diff between origin/main and HEAD.'
+timeout 60 codex exec -m gpt-6-luna -s read-only --disable apps --disable plugins --disable skill_mcp_dependency_install 'Review the diff between origin/main and HEAD.'
 
-timeout 120 codex exec -m gpt-6.2-sol -s read-only --ignore-user-config --disable apps --disable plugins --disable skill_mcp_dependency_install -c model_reasoning_effort=medium - <<'EOF'
+timeout 120 codex exec -m gpt-6.2-sol -s read-only --disable apps --disable plugins --disable skill_mcp_dependency_install -c model_reasoning_effort=medium - <<'EOF'
 Compare the error-handling paths in the supplied refs.
 Return findings with file and line references.
 EOF
 ~~~
 
-Use a single-quoted positional brief or a terminal heredoc with a single-quoted delimiter and `-` as the prompt argument. The quoted delimiter keeps shell syntax in the brief literal. A verified invocation uses one of the Manager's five work calls. It can include a literal leading `cd <dir> &&`, `timeout <duration>`, or `-C <dir>`. Shell expansions, additional commands, output redirects, `-o <file>`, and config overrides other than `model_reasoning_effort` fall outside the shell approval exemption.
+Use a single-quoted positional brief or a terminal heredoc with a single-quoted delimiter and `-` as the prompt argument. The quoted delimiter keeps shell syntax in the brief literal. A verified invocation uses one of the Manager's five work calls. It can include a literal leading `cd <dir> &&`, `timeout <duration>`, or `-C <dir>`. Bare `codex` and `timeout` resolve through the Manager's `PATH`. Custom and relative executable paths fall outside the exemption.
+
+The exemption accepts `-c` or `--config` for a valid `model_reasoning_effort` or a server's literal `enabled=false` override. Shell expansions, additional commands, output redirects, and `-o <file>` fall outside the exemption.
 
 For authorized write work, `-s workspace-write` accepts `-o <file>` to save the final message. Add `-c sandbox_workspace_write.network_access=true` only when the brief authorizes network work such as `git push` or `gh`. The Codex dispatch hook denies `danger-full-access` on the paths covered by its sandbox check. If the sandbox cannot start, report the gap.
 

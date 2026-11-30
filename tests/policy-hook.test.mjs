@@ -190,11 +190,11 @@ describe("policy hook", () => {
   const BOT_URL = "https://example.test/org/project/settings";
   const APPROVED = "Manager work approval: https://example.test/approval";
   const BROWSER_TASK = `Browser task: ${BOT} https://example.test/task`;
-  const withoutCodexMcp = "--ignore-user-config --disable apps --disable plugins --disable skill_mcp_dependency_install";
+  const disableCodexMcpFeatures = "--disable apps --disable plugins --disable skill_mcp_dependency_install";
   const readOnlyCodexCommands = [
-    `codex exec -m gpt-6-luna -s read-only ${withoutCodexMcp} 'Review > and git push in the patch.'`,
-    `cd . && timeout 60 /usr/local/bin/codex exec -C . --model=gpt-6.2-sol --sandbox=read-only ${withoutCodexMcp} -c model_reasoning_effort=medium 'Review.'`,
-    `codex exec -m gpt-6-luna -s=read-only ${withoutCodexMcp} - <<'BRIEF'\nrm sample; git push > example\n$(literal)\nBRIEF\n`,
+    `codex exec -m gpt-6-luna -s read-only ${disableCodexMcpFeatures} -c mcp_servers.sample_one.enabled=false 'Review > and git push in the patch.'`,
+    `cd . && timeout 60 /usr/local/bin/codex exec -C . --model=gpt-6.2-sol --sandbox=read-only ${disableCodexMcpFeatures} -c model_reasoning_effort=medium --config=mcp_servers.sample-two.enabled=false 'Review.'`,
+    `codex exec -m gpt-6-luna -s=read-only ${disableCodexMcpFeatures} - <<'BRIEF'\nrm sample; git push > example\n$(literal)\nBRIEF\n`,
   ];
 
   function configureBrowser(extra = "") {
@@ -3041,7 +3041,7 @@ describe("policy hook", () => {
       for (let i = 0; i < 2; i++) assert.equal(run("pwd"), null);
       assert.match(run(readOnlyCodexCommands[0]).permissionDecisionReason, /sixth counted work call/);
 
-      const base = `codex exec -m gpt-6-luna -s read-only ${withoutCodexMcp}`;
+      const base = `codex exec -m gpt-6-luna -s read-only ${disableCodexMcpFeatures}`;
       for (const flags of ["--sandbox=danger-full-access", "-c sandbox_mode=danger-full-access",
         `'--config=sandbox_mode="danger-full-access"'`, "--dangerously-bypass-approvals-and-sandbox"]) {
         assert.match(run(`codex exec -m gpt-6-luna ${flags} 'Review.'`).permissionDecisionReason, /cannot use danger-full-access/);
@@ -3049,16 +3049,22 @@ describe("policy hook", () => {
       for (const command of [
         "codex exec -m gpt-6-luna 'Review.'",
         "codex exec -m gpt-6-luna -s read-only 'Review.'",
-        "codex exec -m gpt-6-luna -s read-only --ignore-user-config 'Review.'",
-        `codex exec -s read-only ${withoutCodexMcp} 'Review.'`,
-        `codex exec -m gpt-6-luna -s workspace-write ${withoutCodexMcp} 'Review.'`,
-        `codex exec -m gpt-6.2-sol -s read-only ${withoutCodexMcp} -c model_reasoning_effort=low 'Review.'`,
+        `${base} --ignore-user-config 'Review.'`,
+        "codex exec -m gpt-6-luna -s read-only --disable apps --disable plugins 'Review.'",
+        `codex exec -s read-only ${disableCodexMcpFeatures} 'Review.'`,
+        `codex exec -m gpt-6-luna -s workspace-write ${disableCodexMcpFeatures} 'Review.'`,
+        `codex exec -m gpt-6.2-sol -s read-only ${disableCodexMcpFeatures} -c model_reasoning_effort=low 'Review.'`,
         `${base} - <<BRIEF\n$(printf prompt)\nBRIEF`,
         `${base} - <<BRIEF\nReview.\nBRIEF`,
         `${base} 'Review.' && pwd`,
         `${base} 'Review.' > output`,
         `${base} -o output 'Review.'`,
         `${base} -c approval_policy=never 'Review.'`,
+        `${base} -c model_reasoning_effort=unknown 'Review.'`,
+        `${base} -c mcp_servers.sample.enabled=true 'Review.'`,
+        `${base} -c 'mcp_servers.sample.enabled="false"' 'Review.'`,
+        `${base} -c mcp_servers.sample.child.enabled=false 'Review.'`,
+        `${base} -c mcp_servers.sample.command=other 'Review.'`,
         `${base} -c sandbox_mode=workspace-write 'Review.'`,
         `${base} --unknown 'Review.'`,
         `${base} "$(pwd)"`,
