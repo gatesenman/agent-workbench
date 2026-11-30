@@ -3,10 +3,11 @@ import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { NOT_INSTALLED } from "../skills/workbench-setup/scripts/cli.mjs";
+import { runPrune } from "../skills/workbench-setup/scripts/prune.mjs";
 import { runOps } from "../skills/workbench-setup/scripts/ops.mjs";
 
-const commands = ["install", "update", "status", "lanes", "trust", "uninstall", "workers", "prune"];
+const commands = ["install", "update", "status", "lanes", "trust", "uninstall", "workers", "ops"];
 const usage = `Usage: awb <command> [options]
 
 Commands:
@@ -29,8 +30,11 @@ let home = realHome;
 let skillsCmd;
 const args = [];
 for (let i = 0; i < argv.length; i += 1) {
-  if (!args.length && argv[i] === "ops") {
-    process.exit(runOps(argv.slice(i + 1), home));
+  if (!args.length && argv[i] === "prune") {
+    process.exit(runPrune(argv.slice(i + 1)));
+  } else if (!args.length && argv[i] === "ops") {
+    args.push(...argv.slice(i));
+    break;
   } else if (argv[i] === "--home") {
     if (!argv[i + 1]) {
       console.error("awb: --home requires a path");
@@ -49,8 +53,20 @@ for (let i = 0; i < argv.length; i += 1) {
 }
 
 const command = args[0] ?? "help";
-if (command === "help" || command === "--help" || command === "-h") {
-  console.log(usage);
+if (command === "setup" && (args.includes("--help") || args.includes("-h"))) {
+  console.log(`Usage: awb setup [options]
+
+Install Agent Workbench skills and apply global setup.
+
+Options:
+  --home <path>          Use a selected home directory
+  --skills-cmd <command> Use a skills CLI command instead of npx`);
+  process.exit(0);
+}
+if (command === "version" && (args.includes("--help") || args.includes("-h"))) {
+  console.log(`Usage: awb version
+
+Print the awb version.`);
   process.exit(0);
 }
 if (command === "version" || command === "--version") {
@@ -69,8 +85,22 @@ const run = (executable, parameters, options = {}) => {
 };
 const runWorkbench = (parameters) => run(process.execPath, [script, "--home", home, ...parameters]);
 
-if (command === "prune") {
-  process.exit(run(process.execPath, [fileURLToPath(new URL("./prune.mjs", import.meta.url)), ...args.slice(1)]));
+const topic = command === "help" ? args[1] : undefined;
+if (command === "ops" || topic === "ops") {
+  const opsArgs = topic === "ops" ? ["--help"] : args.slice(1);
+  if (!pathExists(script) || opsArgs[0] === "thermal") process.exit(runOps(opsArgs, home));
+  if ([undefined, "help", "--help", "-h"].includes(opsArgs[0])) {
+    process.exit(runWorkbench(["help", "ops"]));
+  }
+}
+
+if (command === "help" || command === "--help" || command === "-h") {
+  if (topic === "prune") process.exit(runPrune(["--help"]));
+  if ([...commands, "setup", "version"].includes(topic) && pathExists(script)) {
+    process.exit(runWorkbench([topic, "--help"]));
+  }
+  console.log(usage);
+  process.exit(0);
 }
 
 if (command === "setup") {
@@ -98,17 +128,15 @@ if (command === "setup") {
     const updateResult = runSkills(["update", personal, "-g", "-y"]);
     if (updateResult !== 0) process.exit(updateResult);
   }
-  const installResult = runWorkbench(["install"]);
-  if (installResult !== 0) process.exit(installResult);
-  process.exit(runWorkbench(["status"]));
+  process.exit(runWorkbench(["install", "--from-setup"]));
 }
 
 if (!commands.includes(command)) {
   console.error(`awb: unknown command '${command}'\n\n${usage}`);
   process.exit(2);
 }
-if (!args.includes("--help") && !args.includes("-h") && !pathExists(script)) {
-  console.error("Agent Workbench isn't installed; run: npx @onsager/awb setup");
+if (!pathExists(script)) {
+  console.error(`awb: ${NOT_INSTALLED}`);
   process.exit(1);
 }
 process.exit(runWorkbench(args));
