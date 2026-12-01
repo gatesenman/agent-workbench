@@ -1810,7 +1810,7 @@ const WINDOWS_READS = new Set([...LOCAL_READS, "get-content", "get-childitem", "
 // Ostrom goal arguments need literal prose and JSON. Keep shell syntax and
 // expansions out of this Windows pattern without widening other allowlists.
 const WINDOWS_OSTROM_WORD = String.raw`(?:[A-Za-z0-9_./\\:~+=-]+|'[^'\r\n$\x60%&;|<>!‘’“”]*'|"[^"\r\n$\x60%&;|<>!‘’“”]*")`;
-const WINDOWS_OSTROM = new RegExp(String.raw`^[ \t]*(ostrom(?:-goal)?)(?:[ \t]+${WINDOWS_OSTROM_WORD})*[ \t]*(?![\s\S])`, "i");
+const WINDOWS_OSTROM = new RegExp(String.raw`^[ \t]*(ostrom(?:-goal)?(?:\.cmd|\.exe)?)(?:[ \t]+${WINDOWS_OSTROM_WORD})*[ \t]*(?![\s\S])`, "i");
 const OSTROM_MANAGER_COMMANDS = new Set([
   "status", "digest", "goal get", "goal set", "goal complete", "goal audit",
   "friction log", "friction list", "lane list", "lane show", "decision list",
@@ -1821,7 +1821,8 @@ const OSTROM_MANAGER_COMMANDS = new Set([
 function isAllowedManagerOstromCommand(shellCommand, nativeWindowsShell) {
   const standalone = nativeWindowsShell ? WINDOWS_OSTROM : STANDALONE_SHELL;
   const match = standalone.exec(shellCommand);
-  if (!match || !["ostrom", "ostrom-goal"].includes(match[1].toLowerCase())) return false;
+  const executable = match?.[1].toLowerCase().replace(/\.(?:cmd|exe)$/, "");
+  if (!executable || !["ostrom", "ostrom-goal"].includes(executable)) return false;
   if (/\$\(|`|<\(|>\(/.test(shellCommand)) return false;
   let argv;
   try { argv = shlex(shellCommand, true, false, false, nativeWindowsShell); }
@@ -1831,7 +1832,7 @@ function isAllowedManagerOstromCommand(shellCommand, nativeWindowsShell) {
   if (args[0] === "--json") args.shift();
   const [first, second] = args;
   // Keep the legacy command only until all Managers have migrated by 2026-12-10.
-  if (argv[0].toLowerCase() === "ostrom-goal") return ["set", "complete", "get"].includes(first);
+  if (argv[0].toLowerCase().replace(/\.(?:cmd|exe)$/, "") === "ostrom-goal") return ["set", "complete", "get"].includes(first);
   return OSTROM_MANAGER_COMMANDS.has(first === "status" || first === "digest" ? first : `${first} ${second}`);
 }
 
@@ -1850,7 +1851,8 @@ function mutatingBash(command, allowMemoryRedirect = false, manager = false) {
     const [executable, operation, ...args] = statement;
     const program = executableName(executable);
     if (["tee", "rm", "mv", "cp", "mkdir", "touch", "chmod"].includes(program) ||
-        (manager && (program === "ostrom" || program === "ostrom-goal")) ||
+        ["ostrom-goal", "ostrom-goal.cmd"].includes(program) ||
+        (manager && program === "ostrom") ||
         (program === "sed" && words.some((word) => word === "-i" || word.startsWith("-i"))) ||
         (["npm", "pnpm", "yarn"].includes(program) && ["install", "publish"].includes(operation)) ||
         (program === "pip" && operation === "install") ||

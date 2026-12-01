@@ -401,7 +401,8 @@ describe("policy hook", () => {
   const readOnlyDenial = /Read-only Workers cannot edit files/;
   const shellReads = ["git status --short", "git show HEAD", "git log -1", "cat notes.md", "grep text notes.md", "gh pr view 1"];
   const shellWrites = ["touch notes.md", "git commit -m change", "echo change > notes.md",
-    "rm.exe notes.md", "mv.exe old.md new.md", "cp.exe old.md new.md", "npm.exe install", "gh.exe api repos/o/r"];
+    "rm.exe notes.md", "mv.exe old.md new.md", "cp.exe old.md new.md", "npm.exe install", "gh.exe api repos/o/r",
+    "ostrom-goal set lane", "ostrom-goal.cmd set lane"];
   const goalCommand = `ostrom-goal set lane --statement 'Release v0.2.60 with #257 (thermal debounce)' --plan '{"items":["a","b"]}'`;
   const compoundGoalCommands = ["ostrom-goal complete lane; pwd", "ostrom-goal complete lane && pwd",
     "ostrom-goal complete lane | cat", "pwd; ostrom-goal complete lane", "ostrom-goal complete lane >out",
@@ -434,6 +435,8 @@ describe("policy hook", () => {
     String.raw`& "C:\Program Files\Ostrom\ostrom.exe" status`,
     String.raw`.\ostrom-goal.cmd get`,
   ];
+
+  const allowedWindowsOstromCommands = ["ostrom.exe status", "ostrom.cmd --json lane list", "ostrom-goal.exe set lane"];
 
   test("Claude uses the active profile's native agent type for Worker edit and shell policy", () => {
     bundle = workerBundle(WORKERS, [NEUTRAL_OVERRIDE]);
@@ -490,6 +493,9 @@ describe("policy hook", () => {
       const specificDenials = tool === "Bash" ? wrappedOstromCommands : deniedWindowsOstromCommands;
       for (const command of [...deniedOstromCommands, ...specificDenials]) {
         assert.match(call(command)?.permissionDecisionReason ?? "", /Manager work approval/, command);
+      }
+      if (tool === "PowerShell") {
+        for (const command of allowedWindowsOstromCommands) assert.equal(call(command), null, command);
       }
       assert.equal(call("ostrom lane create", true), null);
     }
@@ -2691,6 +2697,9 @@ describe("policy hook", () => {
       for (const [index, command] of allowedOstromCommands.entries()) {
         assert.deepEqual(antigravity(run(command), env, { lastUserInput: `Ostrom allow ${index}` }), { decision: "allow" }, command);
       }
+      if (windows) for (const command of allowedWindowsOstromCommands) {
+        assert.deepEqual(antigravity(run(command), env, { lastUserInput: `Windows Ostrom allow ${command}` }), { decision: "allow" }, command);
+      }
       const denied = [...deniedOstromCommands, ...wrappedOstromCommands, ...(windows ? windowsOstromExpansions : [])];
       for (const [index, command] of denied.entries()) {
         assert.match(antigravity(run(command), env, { lastUserInput: `Ostrom deny ${index}` }).reason, /Manager work approval/, command);
@@ -3601,6 +3610,9 @@ describe("policy hook", () => {
           return tool("manager", name, { command });
         };
         for (const command of allowedOstromCommands) assert.equal(call(command), null, command);
+        if (windows && name === "exec_command") {
+          for (const command of allowedWindowsOstromCommands) assert.equal(call(command), null, command);
+        }
         const specificDenials = name === "Bash" ? wrappedOstromCommands : deniedWindowsOstromCommands;
         for (const command of [...deniedOstromCommands, ...specificDenials, "ostrom-extra status", "bash -c 'ostrom status'", "ostrom<input status"]) {
           assert.equal(call(command)?.permissionDecision, "deny", command);
