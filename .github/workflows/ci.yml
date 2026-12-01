@@ -84,3 +84,51 @@ jobs:
           done
           global_snapshot > "$tmp/global-after.txt"
           diff -u "$tmp/global-before.txt" "$tmp/global-after.txt"
+
+  validate-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.20'
+      - name: Run retained tests
+        shell: pwsh
+        run: node --test (Get-ChildItem tests/*.test.mjs | Sort-Object Name | ForEach-Object FullName)
+      - name: Run native Windows install and hook smoke
+        if: always()
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tempHome = Join-Path $env:RUNNER_TEMP ([guid]::NewGuid().ToString())
+          New-Item -ItemType Directory -Path $tempHome | Out-Null
+          $env:HOME = $tempHome
+          $env:USERPROFILE = $tempHome
+          $skills = Join-Path $tempHome '.agents/skills'
+          New-Item -ItemType Directory -Path $skills -Force | Out-Null
+          Copy-Item -Path (Join-Path $env:GITHUB_WORKSPACE 'skills/*') -Destination $skills -Recurse -Force
+
+          node skills/workbench-setup/scripts/workbench.mjs install
+          node skills/workbench-setup/scripts/workbench.mjs status
+
+          $claudePath = Join-Path $tempHome '.claude/settings.json'
+          $codexPath = Join-Path $tempHome '.codex/hooks.json'
+          $claude = Get-Content -Raw $claudePath | ConvertFrom-Json
+          $codex = Get-Content -Raw $codexPath | ConvertFrom-Json
+          $commands = @(
+            $claude.hooks.PreToolUse | ForEach-Object { $_.hooks | ForEach-Object { $_.command } }
+            $codex.hooks.PreToolUse | ForEach-Object { $_.hooks | ForEach-Object { $_.command } }
+          ) | Where-Object { $_ }
+          if (-not $commands) { throw 'No configured PreToolUse hook commands were generated.' }
+          foreach ($command in $commands | Select-Object -Unique) {
+            Write-Host "Testing configured hook command: $command"
+            try {
+              '{"tool_name":"Read","tool_input":{}}' | Invoke-Expression $command
+            } catch {
+              Write-Error "Native PowerShell could not invoke configured hook command: $($_.Exception.Message)"
+              exit 1
+            }
+            if ($LASTEXITCODE -and $LASTEXITCODE -ne 0) {
+              throw "Configured hook command exited with code $LASTEXITCODE"
+            }
+          }
