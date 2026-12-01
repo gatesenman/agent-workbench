@@ -1802,10 +1802,41 @@ const LOCAL_READS = new Set(["cat", "grep", "head", "ls", "pwd", "tail", "wc"]);
 
 // Use a small literal subset for native Windows shells. A Bash parse cannot
 // establish that PowerShell expressions or cmd.exe expansions are read-only.
-const WINDOWS_LITERAL_WORD = String.raw`(?:[A-Za-z0-9_./\\:~+=-]+|'[A-Za-z0-9 _./\\:~+=,?-]*'|"[A-Za-z0-9 _./\\:~+=,?-]*")`;
+const WINDOWS_LITERAL_WORD = String.raw`(?:[A-Za-z0-9_./\\:~+=-]+|'[^'\r\n]*'|"[^"\r\n]*")`;
 const WINDOWS_STANDALONE = new RegExp(String.raw`^[ \t]*([a-z.-]+)(?:[ \t]+${WINDOWS_LITERAL_WORD})*[ \t]*(?![\s\S])`, "i");
 const WINDOWS_ESCALATION_READ = new RegExp(String.raw`^[ \t]*(?:awb|agent-workbench)(?:\.cmd|\.exe)?[ \t]+escalate(?:[ \t]+${WINDOWS_LITERAL_WORD})*[ \t]*(?![\s\S])`, "i");
 const WINDOWS_READS = new Set([...LOCAL_READS, "get-content", "get-childitem", "get-location"]);
+
+const OSTROM_MANAGER_COMMANDS = new Set([
+  "status", "digest", "goal get", "goal set", "goal complete", "goal audit",
+  "friction log", "friction list", "lane list", "lane show", "decision list",
+  "decision show", "decision verify", "budget list", "spend summary",
+  "spend pricing-pilot", "adoption summary", "policy list", "reminder list",
+]);
+
+function isAllowedManagerOstromCommand(shellCommand, nativeWindowsShell) {
+  if (typeof shellCommand !== "string" || /\$\(|`|<\(|>\(/.test(shellCommand)) return false;
+  const standalone = nativeWindowsShell ? WINDOWS_STANDALONE : STANDALONE_SHELL;
+  const match = standalone.exec(shellCommand);
+  if (!match || !["ostrom", "ostrom-goal"].includes(match[1].toLowerCase())) return false;
+  // Keep the legacy command only until all Managers have migrated by 2026-12-10.
+  if (match[1].toLowerCase() === "ostrom-goal" && nativeWindowsShell) {
+    if (/[;&|<>\n\r$`]/.test(shellCommand)) return false;
+  }
+  let argv;
+  try { argv = shlex(shellCommand, false, false, false, nativeWindowsShell); }
+  catch { return false; }
+  if (argv[0]?.toLowerCase() !== match[1].toLowerCase()) return false;
+  const args = argv.slice(1);
+  if (args.some((arg) => arg === "--db" || arg === "--socket" || arg.startsWith("--db=") || arg.startsWith("--socket="))) return false;
+  if (nativeWindowsShell && /[;&|<>\n\r]/.test(shellCommand)) return false;
+  if (args[0] === "--json") args.shift();
+  if (args[0]?.startsWith("-") && args[0] !== "--json") return false;
+  const normalized = args.filter((arg) => arg !== "--json");
+  const first = normalized[0];
+  if (argv[0].toLowerCase() === "ostrom-goal") return ["set", "complete", "get"].includes(first);
+  return OSTROM_MANAGER_COMMANDS.has(normalized.slice(0, first === "status" || first === "digest" ? 1 : 2).join(" "));
+}
 
 function mutatingBash(command, allowMemoryRedirect = false) {
   let commands;
@@ -1822,7 +1853,7 @@ function mutatingBash(command, allowMemoryRedirect = false) {
     const [executable, operation, ...args] = statement;
     const program = executableName(executable);
     if (["tee", "rm", "mv", "cp", "mkdir", "touch", "chmod"].includes(program) ||
-        program === "ostrom-goal" ||
+        ((program === "ostrom-goal" || program === "ostrom") && !isAllowedManagerOstromCommand(command, false)) ||
         (program === "sed" && words.some((word) => word === "-i" || word.startsWith("-i"))) ||
         (["npm", "pnpm", "yarn"].includes(program) && ["install", "publish"].includes(operation)) ||
         (program === "pip" && operation === "install") ||
@@ -2091,14 +2122,14 @@ async function main() {
       isCleanReadOnlyCodexExec(codexCall, workers, shellEvent);
     const standaloneProgram = nativeWindowsShell ? windowsProgram : isShell ? STANDALONE_SHELL.exec(shellCommand)?.[1] : undefined;
     const localRead = (nativeWindowsShell ? WINDOWS_READS : LOCAL_READS).has(standaloneProgram);
-    const managerGoalCommand = mainLoop && !workerContext && standaloneProgram === "ostrom-goal";
+    const managerGoalCommand = mainLoop && !workerContext && isShell && isAllowedManagerOstromCommand(shellCommand, nativeWindowsShell);
     const managerGithubRead = mainLoop && !workerContext && isShell && isOneShotGithubRead(shellCommand);
     if (codexManager && isShell && !managerState.worker && !workApproved() && !managerGoalCommand && !managerGithubRead &&
         !cleanCodexReview && !isReadOnlyWorkbenchCommand(shellCommand, nativeWindowsShell) && !localRead) {
       const [shellReason, shellRule] = classifyBash(shellCommand, shellEvent, false, nativeWindowsShell);
       if (shellReason) emitPreToolUse("deny", shellReason, shellRule);
       else emitPreToolUse("deny", "Enrolled Codex Managers need `Manager work approval: <link>` at the start " +
-        "of the turn for other shell work. Allowed standalone commands are cat, grep, head, ls, pwd, tail, wc, ostrom-goal, " +
+        "of the turn for other shell work. Allowed standalone commands are cat, grep, head, ls, pwd, tail, wc, ostrom status, digest, goal get|set|complete|audit, friction log|list, lane list|show, decision list|show|verify, budget list, spend summary|pricing-pilot, adoption summary, policy list, reminder list, and ostrom-goal set|complete|get (temporary through 2026-12-10), " +
         "awb or agent-workbench with workers, status [--json], version, lanes [--json], ops thermal now, or escalate, " +
         "and gh pr view/checks/list, gh issue view/list, gh run view/list, or read-only gh api. " +
         "A verified standalone codex exec -s read-only invocation can dispatch a Worker. " +
