@@ -1,4 +1,3 @@
-import { spawnSync } from "node:child_process";
 import { randomInt } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -12,16 +11,16 @@ Options:
   --option <label>       Repeat 2–5 times, up to 40 characters each (first is recommended)
   --deadline <time>      Optional UTC deadline as YYYY-MM-DDTHH:MM:SSZ
   --lane <name>          Lane name (defaults to the current directory name)
-  --source-thread <id>   Sender thread (defaults to T3_THREAD_ID, if set)
+  --source-thread <id>   Sender thread (defaults to T3CODE_THREAD_ID, then T3_THREAD_ID)
   --re <id>              Related WB_MSG ID (defaults to "none")
   --home <path>          Use a selected home directory for formatting
   --json                 Print the target, payload and message as JSON
-  --send                 Deliver to the configured Chief PM on local T3
   --help, -h             Show command help
 
 The summary must contain 1–300 characters. Summaries and labels must be
 single-line text without control characters. Decisions require options.
-The recipient comes from policy.chief_pm in the installed workers.json.`;
+The recipient comes from policy.chief_pm in the installed workers.json.
+Use --json and pass target.environmentId, target.threadId, and message to MCP t3_thread_send.`;
 
 const footerKinds = new Map([
   ["decision", "decision-request"],
@@ -35,22 +34,35 @@ const formatTime = (date) => date.toISOString().replace(/\.\d{3}Z$/, "Z");
 const characterCount = (value) => Array.from(value).length;
 
 function parseEscalation(args) {
-  const { values } = parseArgs({
-    args,
-    options: {
-      kind: { type: "string" },
-      summary: { type: "string" },
-      option: { type: "string", multiple: true, default: [] },
-      deadline: { type: "string" },
-      lane: { type: "string", default: path.basename(process.cwd()) || "unknown" },
-      "source-thread": { type: "string" },
-      re: { type: "string", default: "none" },
-      home: { type: "string" },
-      json: { type: "boolean" },
-      send: { type: "boolean" },
-      help: { type: "boolean", short: "h" },
-    },
-  });
+  const options = {
+    kind: { type: "string" },
+    summary: { type: "string" },
+    option: { type: "string", multiple: true, default: [] },
+    deadline: { type: "string" },
+    lane: { type: "string", default: path.basename(process.cwd()) || "unknown" },
+    "source-thread": { type: "string" },
+    re: { type: "string", default: "none" },
+    home: { type: "string" },
+    json: { type: "boolean" },
+    help: { type: "boolean", short: "h" },
+  };
+  const isSend = (arg) => arg === "--send" || arg?.startsWith("--send=");
+  const normalizedArgs = [...args];
+  for (let index = 0; index < normalizedArgs.length; index++) {
+    const arg = normalizedArgs[index];
+    if (arg === "--") break;
+    if (isSend(arg)) {
+      throw new Error("--send is no longer supported. Use awb escalate --json and pass target.environmentId, target.threadId, and message to MCP t3_thread_send.");
+    }
+    if (arg.startsWith("--") && options[arg.slice(2)]?.type === "string") {
+      const value = normalizedArgs[index + 1];
+      if (value === "--") break;
+      // parseArgs requires equals syntax for values that look like options.
+      if (isSend(value)) normalizedArgs.splice(index, 2, `${arg}=${value}`);
+      else index++;
+    }
+  }
+  const { values } = parseArgs({ args: normalizedArgs, options });
   return values;
 }
 
@@ -77,7 +89,8 @@ function buildEscalation(flags, environment) {
       throw new Error("--deadline must be a valid UTC time as YYYY-MM-DDTHH:MM:SSZ");
     }
   }
-  const sourceThreadId = flags["source-thread"] ?? (process.env.T3_THREAD_ID || null);
+  const nativeThread = process.env.T3CODE_THREAD_ID?.trim();
+  const sourceThreadId = flags["source-thread"] ?? (nativeThread || process.env.T3_THREAD_ID || null);
   if (sourceThreadId !== null && !token.test(sourceThreadId)) throw new Error("--source-thread must be a nonblank ID");
   if (!token.test(re)) throw new Error("--re must be a nonblank WB_MSG ID or none");
 
@@ -127,7 +140,7 @@ function localT3Environment() {
   }
 }
 
-export function runEscalate(args, { home, realHome = os.homedir(), execT3 = spawnSync } = {}) {
+export function runEscalate(args, { home } = {}) {
   try {
     const flags = parseEscalation(args);
     if (flags.help) {
@@ -135,28 +148,12 @@ export function runEscalate(args, { home, realHome = os.homedir(), execT3 = spaw
       return 0;
     }
     if (flags.home === "") throw new Error("--home requires a path");
-    const selectedHome = path.resolve(flags.home ?? home ?? realHome);
-    if (flags.send && selectedHome !== path.resolve(realHome)) {
-      throw new Error("--send requires the current user's home directory. Use --json with a different --home.");
-    }
+    const selectedHome = path.resolve(flags.home ?? home ?? os.homedir());
     const environment = localT3Environment();
     const { payload, message } = buildEscalation(flags, environment);
     const target = chiefTarget(selectedHome);
-    const address = `environmentId=${target.environmentId} threadId=${target.threadId}`;
-    if (flags.send) {
-      const fallback = `Use awb escalate --json and pass the message to MCP t3_thread_send (${address}).`;
-      if (environment !== target.environmentId) {
-        throw new Error(`cannot verify that the Chief PM is on local T3. ${fallback}`);
-      }
-      const result = execT3("t3", ["thread", "send", target.threadId, message]);
-      if (result.error || result.status !== 0) {
-        const reason = result.error?.code ?? result.signal ?? `exit ${result.status}`;
-        throw new Error(`local T3 delivery failed (${reason}). ${fallback}`);
-      }
-    }
     if (flags.json) console.log(JSON.stringify({ target, payload, message }, null, 2));
-    else if (flags.send) console.log(`Escalation sent to ${address}`);
-    else console.log(`Chief PM target: ${address}\n\n${message}`);
+    else console.log(`Chief PM target: environmentId=${target.environmentId} threadId=${target.threadId}\n\n${message}`);
     return 0;
   } catch (error) {
     console.error(`awb escalate: ${error.message}`);

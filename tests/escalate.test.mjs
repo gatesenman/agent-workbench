@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import childProcess, { spawnSync } from "node:child_process";
 import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -25,10 +26,10 @@ function fixture(t) {
   const workers = path.join(stateDir, "workers.json");
   const policy = { chief_pm: { environment: target.environmentId, thread: target.threadId } };
   fs.writeFileSync(workers, JSON.stringify({ base: { policy } }));
-  const env = { ...process.env, T3CODE_HOME: t3Home, T3_THREAD_ID: "thread-sender" };
+  const env = { ...process.env, T3CODE_HOME: t3Home, T3CODE_THREAD_ID: "thread-native", T3_THREAD_ID: "thread-sender" };
   const runCli = (...args) => spawnSync(process.execPath, [cli, ...args], { cwd, env, encoding: "utf8" });
   const run = (...args) => runCli("escalate", "--home", home, ...args);
-  return { home, cwd, identity, workers, env, runCli, run };
+  return { home, workers, env, runCli, run };
 }
 
 test("decision JSON and plain text have the configured target, payload and matching footer", (t) => {
@@ -63,11 +64,13 @@ test("decision JSON and plain text have the configured target, payload and match
 test("blocker and alert work with and without optional flags", (t) => {
   const { run, env } = fixture(t);
   const cases = [
+    { kind: "blocker", footerKind: "blocked", options: [], flags: [], sourceThreadId: "thread-native" },
     { kind: "blocker", footerKind: "blocked", options: [], flags: [], sourceThreadId: "thread-sender" },
     { kind: "alert", footerKind: "alert", options: ["Inspect", "Wait"],
       flags: ["--option", "Inspect", "--option", "Wait"], sourceThreadId: null },
   ];
   for (const { kind, footerKind, options, flags, sourceThreadId } of cases) {
+    if (sourceThreadId !== "thread-native") delete env.T3CODE_THREAD_ID;
     if (sourceThreadId === null) delete env.T3_THREAD_ID;
     const result = run("--kind", kind, ...summary, ...flags, "--json");
     assert.equal(result.status, 0, result.stderr);
@@ -150,59 +153,67 @@ test("only a complete Chief PM route from installed base policy is accepted", (t
   assert.match(missing.stderr, /cannot read installed workers\.json/);
 });
 
-test("--send rejects a home override before or after the subcommand", (t) => {
+const sendGuidance = /--send is no longer supported.*awb escalate --json.*MCP t3_thread_send/;
+
+test("--send exits with MCP guidance before validating other flags", (t) => {
   const { home, runCli } = fixture(t);
-  const args = ["--kind", "alert", ...summary, "--json", "--send"];
-  for (const prefix of [["--home", home, "escalate"], ["escalate", "--home", home]]) {
-    const result = runCli(...prefix, ...args);
-    assert.equal(result.status, 1);
+  for (const args of [
+    ["escalate", "--send"],
+    ["escalate", "--send", "--json"],
+    ["escalate", "--send", "--help"],
+    ["escalate", "--send", "--unknown"],
+    ["escalate", "--send=true"],
+    ["escalate", "--home", "", "--send"],
+    ["--home", home, "escalate", "--send", "--json"],
+    ["escalate", "--home", home, "--kind", "alert", ...summary, "--send", "--json"],
+  ]) {
+    const result = runCli(...args);
+    assert.equal(result.status, 1, JSON.stringify(args));
     assert.equal(result.stdout, "");
-    assert.match(result.stderr, /--send requires the current user's home directory/);
+    assert.match(result.stderr, sendGuidance);
   }
 });
 
-test("--send invokes local T3 with exact arguments and reports unavailable delivery", (t) => {
-  const { home, identity, env } = fixture(t);
-  const previousT3Home = process.env.T3CODE_HOME;
-  process.env.T3CODE_HOME = env.T3CODE_HOME;
-  t.after(() => {
-    if (previousT3Home === undefined) delete process.env.T3CODE_HOME;
-    else process.env.T3CODE_HOME = previousT3Home;
+test("only the --send flag triggers migration guidance", (t) => {
+  const { run } = fixture(t);
+  for (const value of ["--send", "--send=true"]) {
+    const result = run("--kind", "alert", "--summary", value, "--json");
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(JSON.parse(result.stdout).payload.summary, value);
+  }
+  const positional = run("--kind", "alert", ...summary, "--", "--send");
+  assert.equal(positional.status, 1);
+  assert.match(positional.stderr, /Unexpected argument/);
+  assert.doesNotMatch(positional.stderr, sendGuidance);
+});
+
+test("--send does not launch a subprocess", (t) => {
+  const { home } = fixture(t);
+  const error = t.mock.method(console, "error", () => {});
+  const spawn = t.mock.method(childProcess, "spawnSync", () => {
+    throw new Error("unexpected subprocess");
   });
-  const stdout = t.mock.method(console, "log", () => {});
-  const stderr = t.mock.method(console, "error", () => {});
-  const args = ["--kind", "alert", ...summary, "--source-thread", "thread-sender", "--json", "--send"];
-  const execT3 = t.mock.fn(() => ({ status: 0 }));
-  const run = () => runEscalate(args, { home, realHome: home, execT3 });
-
-  assert.equal(run(), 0);
-  const { message } = JSON.parse(stdout.mock.calls[0].arguments[0]);
-  assert.deepEqual(execT3.mock.calls[0].arguments, ["t3", ["thread", "send", target.threadId, message]]);
-
-  execT3.mock.mockImplementation(() => ({ status: 23 }));
-  assert.equal(run(), 1);
-  assert.match(stderr.mock.calls.at(-1).arguments[0], /exit 23.*t3_thread_send \(environmentId=env-chief threadId=thread-chief\)/);
-
-  execT3.mock.mockImplementation(() => ({ error: { code: "ENOENT" } }));
-  assert.equal(run(), 1);
-  assert.match(stderr.mock.calls.at(-1).arguments[0], /ENOENT.*t3_thread_send/);
-
-  execT3.mock.resetCalls();
-  fs.writeFileSync(identity, "env-other");
-  assert.equal(run(), 1);
-  assert.match(stderr.mock.calls.at(-1).arguments[0], /cannot verify.*t3_thread_send/);
-  assert.equal(execT3.mock.callCount(), 0);
+  syncBuiltinESMExports();
+  try {
+    assert.equal(runEscalate(["--kind", "alert", ...summary, "--send", "--json"], { home }), 1);
+    assert.equal(spawn.mock.callCount(), 0);
+    assert.match(error.mock.calls[0].arguments[0], sendGuidance);
+  } finally {
+    spawn.mock.restore();
+    syncBuiltinESMExports();
+  }
 });
 
 test("escalation help works with both CLI spellings and is listed in the command list", (t) => {
   const { home, runCli } = fixture(t);
   const general = runCli("help");
   assert.equal(general.status, 0, general.stderr);
-  assert.match(general.stdout, /^  escalate\s/m);
+  assert.match(general.stdout, /^  escalate\s+Prepare an escalation for the Chief PM$/m);
   const topic = runCli("--home", home, "help", "escalate");
   const direct = runCli("escalate", "--help");
   assert.equal(topic.status, 0, topic.stderr);
   assert.equal(direct.status, 0, direct.stderr);
   assert.match(direct.stdout, /^Usage: awb escalate/);
   assert.equal(topic.stdout, direct.stdout);
+  assert.doesNotMatch(direct.stdout, /--send/);
 });

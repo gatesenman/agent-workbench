@@ -1687,14 +1687,20 @@ function isOneShotGithubRead(command) {
   }
 }
 
-function isReadOnlyWorkbenchCommand(command) {
-  return /^[ \t]*(?:agent-workbench|awb)[ \t]+(?:workers|version|(?:status|lanes)(?:[ \t]+--json)?|ops[ \t]+thermal[ \t]+now)[ \t]*(?![\s\S])/.test(command);
+// A skills-only update can leave an older CLI installed that still sends messages.
+const isEscalationSend = (word) => word === "--send" || word.startsWith("--send=");
+
+function isReadOnlyWorkbenchCommand(command, nativeWindows) {
+  if (/^[ \t]*(?:agent-workbench|awb)[ \t]+(?:workers|version|(?:status|lanes)(?:[ \t]+--json)?|ops[ \t]+thermal[ \t]+now)[ \t]*(?![\s\S])/.test(command)) return true;
+  const escalation = nativeWindows ? WINDOWS_ESCALATION_READ : ESCALATION_READ;
+  return escalation.test(command) && !shlex(command, true, false, false, nativeWindows).slice(2).some(isEscalationSend);
 }
 
 // A single argv-style command. Quoted text may contain shell punctuation, but
 // the shell must not be able to run another command or change its redirections.
 const STANDALONE_SHELL_WORD = String.raw`(?:[^ \t\r\n'"\\$\x60<>;&|()*?\[\]{}#!]|\\[^\r\n]|'[^']*'|"(?:[^"\\$\x60]|\\[^\r\n])*")`;
 const STANDALONE_SHELL = new RegExp(String.raw`^[ \t]*([a-z-]+)(?:[ \t]+${STANDALONE_SHELL_WORD}+)*[ \t]*(?![\s\S])`);
+const ESCALATION_READ = new RegExp(String.raw`^[ \t]*(?:awb|agent-workbench)[ \t]+escalate(?:[ \t]+${STANDALONE_SHELL_WORD}+)*[ \t]*(?![\s\S])`);
 // Git and ripgrep can run helpers configured outside the command line.
 const LOCAL_READS = new Set(["cat", "grep", "head", "ls", "pwd", "tail", "wc"]);
 
@@ -1702,6 +1708,7 @@ const LOCAL_READS = new Set(["cat", "grep", "head", "ls", "pwd", "tail", "wc"]);
 // establish that PowerShell expressions or cmd.exe expansions are read-only.
 const WINDOWS_LITERAL_WORD = String.raw`(?:[A-Za-z0-9_./\\:~+=-]+|'[A-Za-z0-9 _./\\:~+=,?-]*'|"[A-Za-z0-9 _./\\:~+=,?-]*")`;
 const WINDOWS_STANDALONE = new RegExp(String.raw`^[ \t]*([a-z.-]+)(?:[ \t]+${WINDOWS_LITERAL_WORD})*[ \t]*(?![\s\S])`, "i");
+const WINDOWS_ESCALATION_READ = new RegExp(String.raw`^[ \t]*(?:awb|agent-workbench)(?:\.cmd|\.exe)?[ \t]+escalate(?:[ \t]+${WINDOWS_LITERAL_WORD})*[ \t]*(?![\s\S])`, "i");
 const WINDOWS_READS = new Set([...LOCAL_READS, "get-content", "get-childitem", "get-location"]);
 
 function mutatingBash(command, allowMemoryRedirect = false) {
@@ -1724,6 +1731,7 @@ function mutatingBash(command, allowMemoryRedirect = false) {
         (["npm", "pnpm", "yarn"].includes(program) && ["install", "publish"].includes(operation)) ||
         (program === "pip" && operation === "install") ||
         (program === "gh" && (operation === "api" || (operation === "run" && args[0] === "download"))) ||
+        (["awb", "agent-workbench"].includes(program) && operation === "escalate" && args.some(isEscalationSend)) ||
         (program === "ssh" && words.length > 2)) return true;
   }
   return false;
@@ -1981,12 +1989,12 @@ async function main() {
     const managerGoalCommand = mainLoop && !workerContext && standaloneProgram === "ostrom-goal";
     const managerGithubRead = mainLoop && !workerContext && isShell && isOneShotGithubRead(shellCommand);
     if (codexManager && isShell && !managerState.worker && !workApproved() && !managerGoalCommand && !managerGithubRead &&
-        !cleanCodexReview && !isReadOnlyWorkbenchCommand(shellCommand) && !localRead) {
+        !cleanCodexReview && !isReadOnlyWorkbenchCommand(shellCommand, nativeWindowsShell) && !localRead) {
       const [shellReason, shellRule] = classifyBash(shellCommand, shellEvent, false, nativeWindowsShell);
       if (shellReason) emitPreToolUse("deny", shellReason, shellRule);
       else emitPreToolUse("deny", "Enrolled Codex Managers need `Manager work approval: <link>` at the start " +
         "of the turn for other shell work. Allowed standalone commands are cat, grep, head, ls, pwd, tail, wc, ostrom-goal, " +
-        "awb or agent-workbench with workers, status [--json], version, lanes [--json], or ops thermal now, " +
+        "awb or agent-workbench with workers, status [--json], version, lanes [--json], ops thermal now, or escalate, " +
         "and gh pr view/checks/list, gh issue view/list, gh run view/list, or read-only gh api. " +
         "A verified standalone codex exec -s read-only invocation can dispatch a Worker. " +
         "Use a single command without pipes or &&. Send shell work such as rg or git to an L1/L2 Worker.", RULE.codexShellApproval);
@@ -2002,7 +2010,7 @@ async function main() {
     const agyStateWrite = agyManagementWrite;
     const isPatch = codex && tool === "apply_patch";
     const shellWrite = shellTool && !cleanCodexReview && (nativeWindowsShell
-      ? !localRead && !isReadOnlyWorkbenchCommand(shellCommand) &&
+      ? !localRead && !isReadOnlyWorkbenchCommand(shellCommand, nativeWindowsShell) &&
         !(/^[ \t]*gh[ \t]+(?:pr|issue|run)[ \t]/.test(shellCommand) && isOneShotGithubRead(shellCommand))
       : mutatingBash(shellCommand));
     if ((isEdit || agyStateWrite || isPatch || shellWrite) &&
