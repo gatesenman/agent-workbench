@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { once } from "node:events";
 import { createServer } from "node:http";
 import fs from "node:fs";
@@ -10,6 +11,7 @@ import { after, beforeEach, describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { Worker } from "node:worker_threads";
 
+import { windows } from "./fixtures/executables.mjs";
 import { workerBundle } from "../skills/workbench-setup/scripts/workbench.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -107,6 +109,10 @@ describe("policy hook", () => {
     hook_event_name: "PreToolUse", tool_name: "mcp__t3-code__t3_thread_send",
     tool_input: { threadId: "peer", mode: "auto", message },
   }), env);
+
+  function counterPath(thread) {
+    return path.join(directory, "wbmsg", createHash("sha256").update(thread).digest("hex") + ".seq");
+  }
 
   function configureChief(chief) {
     const overlay = path.join(directory, "chief-workers.yml");
@@ -333,7 +339,8 @@ describe("policy hook", () => {
 
   const readOnlyDenial = /Read-only Workers cannot edit files/;
   const shellReads = ["git status --short", "git show HEAD", "git log -1", "cat notes.md", "grep text notes.md", "gh pr view 1"];
-  const shellWrites = ["touch notes.md", "git commit -m change", "echo change > notes.md"];
+  const shellWrites = ["touch notes.md", "git commit -m change", "echo change > notes.md",
+    "rm.exe notes.md", "mv.exe old.md new.md", "cp.exe old.md new.md", "npm.exe install", "gh.exe api repos/o/r"];
   const goalCommand = `ostrom-goal set lane --statement 'Use ; && | $(literal) as text' --plan '{\n  "goal":"read"\n}'`;
   const compoundGoalCommands = ["ostrom-goal complete lane; pwd", "ostrom-goal complete lane && pwd",
     "ostrom-goal complete lane | cat", "pwd; ostrom-goal complete lane", "ostrom-goal complete lane >out",
@@ -365,6 +372,23 @@ describe("policy hook", () => {
       assert.match(call("Bash", { command }, "fast").permissionDecisionReason, readOnlyDenial, command);
     }
     assert.equal(call("Bash", { command: githubApiReads[0] }, "standard"), null);
+  });
+
+  test("PowerShell fails closed for unapproved Managers and read-only Workers", () => {
+    bundle.profiles.codex.tiers["haiku-review"].access = "read-only";
+    fs.writeFileSync(workers, JSON.stringify(bundle));
+    const worker = { agent_id: "child", agent_type: "haiku-review" };
+    for (const [index, tool] of ["PowerShell", "powershell"].entries()) {
+      const session = "native-shell-" + index;
+      assert.equal(browserCall(session, tool, { command: "Get-Location" }), null);
+      const read = 'Get-Content "C:\\example path\\notes.md"';
+      assert.equal(browserCall(session, tool, { command: read }, worker), null);
+      for (const command of ["Set-Content notes.md value", "Get-Location | Out-File notes.md",
+        "Get-Content $(New-Item notes.md)", "unknown-command"]) {
+        assert.match(browserCall(session, tool, { command }).permissionDecisionReason, /Manager work approval/);
+        assert.match(browserCall(session, tool, { command }, worker).permissionDecisionReason, readOnlyDenial);
+      }
+    }
   });
 
   for (const [host, tool, input, rule, role] of [
@@ -566,8 +590,10 @@ describe("policy hook", () => {
 
     const raw = fs.readFileSync(audit, "utf8");
     assert.doesNotMatch(raw, /secret|"(?:text|values|paths|expression)"/);
-    assert.equal(fs.statSync(path.dirname(audit)).mode & 0o777, 0o700);
-    assert.equal(fs.statSync(audit).mode & 0o777, 0o600);
+    if (!windows) {
+      assert.equal(fs.statSync(path.dirname(audit)).mode & 0o777, 0o700);
+      assert.equal(fs.statSync(audit).mode & 0o777, 0o600);
+    }
     const rows = raw.trimEnd().split("\n").map(JSON.parse);
     const common = { session_id: session, cwd, profile: BOT };
     const agent = { ...common, agent_id: "bot-worker", role: "worker" };
@@ -621,9 +647,50 @@ describe("policy hook", () => {
     assert.equal(send("Hi.\n\n-- WB_MSG from=a/b kind=request id=x:1 re=none", env), null);
   });
 
+  test("thread send seeds a hashed counter from a regular legacy file", (t) => {
+    const thread = "5f9a6b10-be25-429c-abb6-1ebd74859825";
+    const env = t3Env(thread);
+    const counter = counterPath(thread);
+    const legacy = path.join(path.dirname(counter), thread + ".seq");
+    const message = "Done.\n-- WB_MSG kind=result";
+    fs.mkdirSync(path.dirname(counter), { recursive: true });
+    fs.writeFileSync(legacy, "41");
+    for (const sequence of [42, 43]) {
+      assert.match(send(message, env).updatedInput.message, new RegExp(`id=74859825:${sequence} `));
+      assert.equal(fs.readFileSync(counter, "utf8"), String(sequence));
+    }
+    assert.equal(fs.readFileSync(legacy, "utf8"), "41");
+
+    const linkedThread = "6f9a6b10-be25-429c-abb6-1ebd74859826";
+    const linkedLegacy = path.join(path.dirname(counter), linkedThread + ".seq");
+    try {
+      fs.symlinkSync(legacy, linkedLegacy, "file");
+    } catch (error) {
+      if (!windows || error.code !== "EPERM") throw error;
+      t.diagnostic("File symlinks require additional privileges on this Windows host.");
+      return;
+    }
+    assert.match(send(message, t3Env(linkedThread)).updatedInput.message, /id=74859826:1 /);
+    assert.equal(fs.readFileSync(counterPath(linkedThread), "utf8"), "1");
+    assert.equal(fs.lstatSync(linkedLegacy).isSymbolicLink(), true);
+    assert.equal(fs.readFileSync(legacy, "utf8"), "41");
+  });
+
+  test("thread send keeps distinct sequence files inside the counter directory", () => {
+    const threads = ["Thread-12345678", "thread-12345678", "thread/12345678", "thread_12345678", "..\\outside-12345678"];
+    for (const thread of threads) {
+      const env = t3Env(thread);
+      assert.match(send("Done.\n-- WB_MSG kind=result", env).updatedInput.message, /id=\S+:1 /);
+    }
+    const entries = fs.readdirSync(path.join(directory, "wbmsg"));
+    assert.equal(entries.length, threads.length);
+    assert.ok(entries.every((entry) => /^[0-9a-f]{64}\.seq$/.test(entry)));
+    assert.ok(!fs.existsSync(path.join(directory, "outside-12345678.seq")));
+  });
+
   test("thread send fails open without stamping while another process holds the counter lock", () => {
     const env = t3Env();
-    const counter = path.join(directory, "wbmsg", env.T3CODE_THREAD_ID.replaceAll("/", "_") + ".seq");
+    const counter = counterPath(env.T3CODE_THREAD_ID);
     fs.mkdirSync(path.dirname(counter), { recursive: true });
     fs.mkdirSync(counter + ".lock");
     fs.writeFileSync(path.join(counter + ".lock", "pid"), String(process.pid));
@@ -635,7 +702,7 @@ describe("policy hook", () => {
 
   test("thread send reclaims a counter lock left by a dead process", () => {
     const env = t3Env();
-    const counter = path.join(directory, "wbmsg", env.T3CODE_THREAD_ID.replaceAll("/", "_") + ".seq");
+    const counter = counterPath(env.T3CODE_THREAD_ID);
     const dead = spawnSync(process.execPath, ["-e", ""]);
     fs.mkdirSync(path.dirname(counter), { recursive: true });
     fs.mkdirSync(counter + ".lock");
@@ -895,10 +962,14 @@ describe("policy hook", () => {
     fs.writeFileSync(path.join(codex, "skills/policy/manager.md"), "policy");
     fs.writeFileSync(path.join(repo, "skills/orchestrate-harnesses/SKILL.md"), "workspace");
     fs.writeFileSync(path.join(home, ".agents/secret.txt"), "secret");
-    fs.symlinkSync(path.join(agentsSkills, "orchestrate-harnesses"), path.join(claude, "skills/orchestrate-harnesses"));
-    fs.symlinkSync(path.join(home, ".agents/secret.txt"), path.join(agentsSkills, "escape"));
+    const linkType = windows ? "junction" : "dir";
+    const privateDir = path.join(home, ".agents/private");
+    fs.mkdirSync(privateDir);
+    fs.writeFileSync(path.join(privateDir, "secret.txt"), "secret");
+    fs.symlinkSync(path.join(agentsSkills, "orchestrate-harnesses"), path.join(claude, "skills/orchestrate-harnesses"), linkType);
+    fs.symlinkSync(privateDir, path.join(agentsSkills, "escape"), linkType);
     const stateHome = path.join(directory, "startup-state");
-    const env = { HOME: home, CLAUDE_CONFIG_DIR: claude, CODEX_HOME: codex, AGENT_WORKBENCH_STATE_HOME: stateHome };
+    const env = { HOME: home, USERPROFILE: home, CLAUDE_CONFIG_DIR: claude, CODEX_HOME: codex, AGENT_WORKBENCH_STATE_HOME: stateHome };
     const prompt = (session_id) => invoke(JSON.stringify({
       hook_event_name: "UserPromptSubmit", session_id, prompt: "Continue.",
     }), env);
@@ -910,6 +981,7 @@ describe("policy hook", () => {
     for (let index = 0; index < 7; index++) assert.equal(call("startup-exempt", "Skill", { skill: "orchestrate-harnesses" }), null);
     for (const file_path of [
       "~/.agents/skills/orchestrate-harnesses/SKILL.md",
+      ...(windows ? ["~\\.agents\\skills\\orchestrate-harnesses\\SKILL.md"] : []),
       "~/.claude/skills/orchestrate-harnesses/SKILL.md",
       path.join(codex, "skills/policy/manager.md"),
     ]) assert.equal(call("startup-exempt", "Read", { file_path }), null, file_path);
@@ -920,7 +992,7 @@ describe("policy hook", () => {
     for (const [session_id, file_path] of [
       ["workspace-read", path.join(repo, "skills/orchestrate-harnesses/SKILL.md")],
       ["traversal-read", "~/.agents/skills/../secret.txt"],
-      ["escape-read", "~/.agents/skills/escape"],
+      ["escape-read", "~/.agents/skills/escape/secret.txt"],
     ]) {
       prompt(session_id);
       for (let index = 0; index < 5; index++) assert.equal(call(session_id, "Read", { file_path }), null);
@@ -1532,12 +1604,12 @@ describe("policy hook", () => {
     const work = path.join(directory, "work");
     fs.mkdirSync(work);
     const alias = path.join(directory, "alias");
-    fs.symlinkSync(work, alias, "dir");
+    fs.symlinkSync(work, alias, windows ? "junction" : "dir");
     const corporate = JSON.parse(JSON.stringify(bundle.profiles.codex));
     corporate.ladder = [{ level: "expert", tiers: ["sol"], approval: "required" }];
     bundle.profile = "codex";
     bundle.profiles.corporate = corporate;
-    bundle.select = [{ path: work, profile: "corporate" }];
+    bundle.select = [{ path: windows ? work.toUpperCase().replaceAll(path.sep, "/") : work, profile: "corporate" }];
     fs.writeFileSync(workers, JSON.stringify(bundle));
     for (const tool of ["Agent", "Task"]) {
       const payload = { tool_name: tool, cwd: path.join(alias, "nested"), tool_input: { subagent_type: "sol" } };
@@ -1933,6 +2005,38 @@ describe("policy hook", () => {
 
   const assertAllowed = (command, cwd) => assert.equal(bashDecision(command, cwd), null, command);
 
+  test("path-qualified Git protects main when Git is off PATH", () => {
+    const repository = makeGitRepo(path.join(directory, "main repo"), "main");
+    const gitPath = execFileSync(windows ? "where.exe" : "which", ["git"], { encoding: "utf8" }).trim().split(/\r?\n/)[0];
+    const emptyPath = path.join(directory, "empty-path");
+    fs.mkdirSync(emptyPath);
+    const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => name.toLowerCase() !== "path"));
+    env.PATH = emptyPath;
+    assert.equal(spawnSync("git", ["--version"], { env }).error?.code, "ENOENT");
+
+    const commit = (executable, target) => invoke(JSON.stringify({
+      tool_name: windows ? "PowerShell" : "Bash", cwd: directory,
+      tool_input: { command: `${windows ? "& " : ""}"${executable}" -C "${path.relative(directory, target)}" commit -m x` },
+    }), env);
+    const subdirectory = path.join(repository, "nested");
+    fs.mkdirSync(subdirectory);
+    assert.match(commit(gitPath, subdirectory)?.permissionDecisionReason, /local main branch is protected/);
+
+    if (!windows) {
+      const untrustedGit = path.join(directory, "git");
+      const marker = path.join(directory, "untrusted-git-ran");
+      fs.writeFileSync(untrustedGit, `#!/bin/sh\nprintf main > ${shellQuote(marker)}\nprintf 'main\\n'\n`, { mode: 0o755 });
+      assert.match(commit(untrustedGit, subdirectory)?.permissionDecisionReason, /local main branch is protected/);
+      assert.equal(fs.existsSync(marker), false);
+    }
+
+    const worktree = path.join(directory, "linked repo");
+    execFileSync("git", ["-C", repository, "switch", "-c", "feature"], { stdio: "pipe" });
+    execFileSync("git", ["-C", repository, "worktree", "add", worktree, "main"], { stdio: "pipe" });
+    assert.match(commit(gitPath, worktree)?.permissionDecisionReason, /local main branch is protected/);
+    assert.equal(commit(gitPath, repository), null);
+  });
+
   test("checkout and switch protection", () => {
     assertProtected('git push "" main');
     for (const command of ["git checkout main", "git checkout master", "git switch main",
@@ -2088,15 +2192,15 @@ describe("policy hook", () => {
       fs.mkdirSync(path.dirname(skill), { recursive: true });
       fs.writeFileSync(skill, "skill");
       fs.writeFileSync(outside, "outside");
-      const scopedEnv = { ...env, HOME: home, CLAUDE_CONFIG_DIR: path.join(home, ".claude"), CODEX_HOME: path.join(home, ".codex") };
+      const scopedEnv = { ...env, HOME: home, USERPROFILE: home, CLAUDE_CONFIG_DIR: path.join(home, ".claude"), CODEX_HOME: path.join(home, ".codex") };
       const read = (Path) => antigravity({ name: "read_file", args: { Path } }, scopedEnv, { lastUserInput: "Inspect installed policy." });
       for (let index = 0; index < 7; index++) assert.equal(read(skill)?.decision, "allow");
       const escaped = path.join(home, ".agents/secret.md");
       fs.writeFileSync(escaped, "secret");
-      fs.symlinkSync(escaped, path.join(home, ".agents/skills/escape"));
+      fs.symlinkSync(path.dirname(escaped), path.join(home, ".agents/skills/escape"), windows ? "junction" : "dir");
       for (const [label, Path] of [
         ["outside", outside], ["traversal", `${home}/.agents/skills/../secret.md`],
-        ["symlink", path.join(home, ".agents/skills/escape")], ["root", path.join(home, ".agents/skills")],
+        ["symlink", path.join(home, ".agents/skills/escape/secret.md")], ["root", path.join(home, ".agents/skills")],
         ["relative-tilde", "~/.agents/skills/policy/SKILL.md"],
       ]) {
         const scenarioRead = (target) => antigravity({ name: "read_file", args: { Path: target } }, scopedEnv,
@@ -2213,7 +2317,7 @@ describe("policy hook", () => {
 
     test("Workers can read but cannot edit installed job sources, the bundle, or claims", () => {
       const home = path.join(directory, "home");
-      const workerEnv = { ...env, HOME: home, T3CODE_THREAD_ID: writer };
+      const workerEnv = { ...env, HOME: home, USERPROFILE: home, T3CODE_THREAD_ID: writer };
       const personal = path.join(home, ".agents/skills/workbench-personal");
       const state = path.join(home, ".local/state/agent-workbench");
       const claims = path.join(state, "one-shot-claims");
@@ -2584,7 +2688,7 @@ describe("policy hook", () => {
     assert.deepEqual(result, { decision: "allow", overwrite: { message: result.overwrite.message } });
     assert.deepEqual(send("No footer.", env), { decision: "allow" });
     assert.deepEqual(send(message, { ...env, T3CODE_THREAD_ID: "" }), { decision: "allow" });
-    fs.writeFileSync(path.join(directory, "wbmsg", "thread-12345678.seq"), "invalid counter");
+    fs.writeFileSync(counterPath(env.T3CODE_THREAD_ID), "invalid counter");
     assert.deepEqual(send(message, env), {
       decision: "deny", reason: "Could not evaluate the Antigravity tool policy.",
     }, "a corrupt footer counter denies the send rather than letting it proceed unstamped");
@@ -2619,7 +2723,7 @@ describe("policy hook", () => {
   });
 
   test("Antigravity PreToolUse adapter shares Bash classification without role metadata", () => {
-    assert.ok(fs.statSync(HOOK).mode & 0o111, "the configured hook entry point must be executable");
+    if (!windows) assert.ok(fs.statSync(HOOK).mode & 0o111, "the configured hook entry point must be executable");
     assert.deepEqual(antigravity({ name: "run_command", args: { CommandLine: "gh run watch 123" } }), {
       decision: "deny", reason: "Blocking GitHub waits are disabled. Use watch_pull_request for waiting and single-call reads for status or logs (see orchestrate-harnesses' GitHub API budget section).",
     });
@@ -2806,12 +2910,43 @@ describe("policy hook", () => {
         assert.equal(patch("native-child", { agent_id: "child", agent_type }), null);
       }
       for (const [name, key] of [["Bash", "command"], ["exec_command", "command"], ["exec_command", "cmd"]]) {
-        const shell = (command, agent = reader) => tool("native-child", name, { [key]: command }, agent);
+        const shell = (command, agent = reader) => tool("native-child", name, { [key]: command, workdir: directory }, agent);
         for (const command of shellWrites) {
           assert.match(shell(command).permissionDecisionReason, readOnlyDenial);
           assert.equal(shell(command, { ...reader, agent_type: "writer" }), null, command);
         }
-        for (const command of shellReads) assert.equal(shell(command), null, command);
+        for (const command of shellReads) {
+          if (windows && name === "exec_command" && command.startsWith("git ")) {
+            assert.match(shell(command).permissionDecisionReason, readOnlyDenial, command);
+          } else assert.equal(shell(command), null, command);
+        }
+      }
+    });
+
+    test("Git executable paths protect main for approved Managers and writable Workers", () => {
+      const main = makeGitRepo(path.join(directory, "main"), "main");
+      const feature = makeGitRepo(path.join(directory, "feature"), "feature");
+      enrol("manager");
+      prompt("manager", APPROVED);
+      const writer = { agent_id: "child", agent_type: "sol" };
+      for (const name of ["exec_command", "PowerShell"]) {
+        const key = name === "exec_command" ? "cmd" : "command";
+        for (const [session, details] of [["manager", {}], ["native-child", writer]]) {
+          const call = (command, workdir) => tool(session, name, { [key]: command, workdir }, details);
+          for (const [command, workdir] of [
+            ["git.exe switch main", feature],
+            ["git.exe push origin main", feature],
+            [String.raw`& "C:\Program Files\Git\bin\GIT.EXE" commit -m x`, main],
+            ["/usr/bin/git commit -m x", main],
+          ]) {
+            assert.match(call(command, workdir).permissionDecisionReason, /local main branch is protected/, command);
+          }
+          assert.equal(call("git.exe commit -m x", feature), null);
+          if (name === "PowerShell" || windows) {
+            assert.match(call(String.raw`C:\Git\bin\git.exe commit -m x`, main).permissionDecisionReason,
+              /local main branch is protected/);
+          }
+        }
       }
     });
 
@@ -3015,7 +3150,8 @@ describe("policy hook", () => {
       for (const [toolName, key] of [["Bash", "command"], ["exec_command", "command"], ["exec_command", "cmd"]]) {
         const call = (session, command, details) => tool(session, toolName, { [key]: command, workdir: directory }, details);
         prompt("manager");
-        for (const command of ["cat ~/.agents/AGENTS.md", "ls", "grep 'unclosed (|)' notes.md"]) {
+        const grep = windows && toolName === "exec_command" ? 'Get-Content "notes file.md"' : "grep 'unclosed (|)' notes.md";
+        for (const command of ["cat ~/.agents/AGENTS.md", "ls", grep]) {
           assert.equal(call("manager", command), null, command);
         }
         assert.equal(JSON.parse(fs.readFileSync(stateFile("manager"), "utf8")).count, 3);
@@ -3061,8 +3197,8 @@ describe("policy hook", () => {
     test("unapproved Codex Managers can only dispatch a literal read-only codex exec", () => {
       enrol("manager");
       prompt("manager");
-      const run = (command) => tool("manager", "exec_command", { command, workdir: directory });
-      for (const command of readOnlyCodexCommands) assert.equal(run(command), null, command);
+      const run = (command) => tool("manager", "Bash", { command, workdir: directory });
+      for (const command of readOnlyCodexCommands) assert.equal(run(command.replaceAll("\n", "\r\n")), null, command);
       for (let i = 0; i < 2; i++) assert.equal(run("pwd"), null);
       assert.match(run(readOnlyCodexCommands[0]).permissionDecisionReason, /sixth counted work call/);
 
@@ -3100,6 +3236,28 @@ describe("policy hook", () => {
         `/tmp/${base} 'Review.'`,
         `./timeout 60 ${base} 'Review.'`,
       ]) assert.match(run(command).permissionDecisionReason, /Manager work approval/, command);
+    });
+
+    test("native Windows Codex exec requires a single literal read-only command", { skip: !windows }, () => {
+      enrol("manager");
+      const call = (cmd) => {
+        prompt("manager");
+        return tool("manager", "exec_command", { cmd, workdir: directory });
+      };
+      const args = 'exec -m gpt-6-luna -s read-only ' + disableCodexMcpFeatures;
+      for (const program of ["codex", "codex.exe", "CODEX.EXE"]) {
+        assert.equal(call(program + " " + args + ' "Review this file."'), null);
+      }
+      for (const command of [
+        "codex.exe exec -m gpt-6-luna -s read-only Review",
+        'codex.exe --disable apps ' + args + ' "Review this file."',
+        'codex.exe ' + args + ' "Review" | Set-Content notes.md',
+        'codex.exe ' + args + ' "$env:BRIEF"',
+        "Set-Content notes.md value",
+      ]) assert.match(call(command).permissionDecisionReason, /Manager work approval/, command);
+      assert.match(call('codex.exe exec -m gpt-6-luna --full-auto "Review"').permissionDecisionReason, /sandbox policy/);
+      assert.match(call(String.raw`& "C:\Program Files\Codex\CODEX.EXE" exec -m gpt-6-luna --full-auto "Review"`).permissionDecisionReason,
+        /sandbox policy/);
     });
 
     test("enrolled Codex Managers can record goals with standalone counted commands", () => {

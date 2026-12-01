@@ -8,6 +8,13 @@ import { isDeepStrictEqual } from "node:util";
 import { denialLane, denialModel } from "./denial-metadata.mjs";
 import { CONFIG_MISSING, delegateTier, resolvePath, selectWorkerProfile, t3Thread, topLevelT3Thread, t3WorkerTier } from "./worker-context.mjs";
 
+const [nodeMajor, nodeMinor] = process.versions.node.split(".").map(Number);
+if (nodeMajor < 22 || (nodeMajor === 22 && nodeMinor < 20)) {
+  console.error("agent-workbench: Node 22.20 or newer is required (found " + process.versions.node + ").");
+  process.exit(1);
+}
+const windows = process.platform === "win32";
+
 const APPROVAL = "L3 Opus Worker needs the user's approval for this task (orchestrate-harnesses Worker ladder).";
 const PROTECTED_BRANCH_REASON = "The local main branch is protected. Use a task branch, origin/main, " +
   "or git switch -c <task> origin/main.";
@@ -182,16 +189,34 @@ function withLock(lock, action) {
   }
 }
 
+function readLegacySequence(directory, thread) {
+  const name = thread.replaceAll("/", "_") + ".seq";
+  if (name.includes("\0") || (windows && /[<>:"\\|?*\x01-\x1f]/.test(name))) return "";
+  const file = path.join(directory, name);
+  if (path.dirname(file) !== directory) return "";
+  try {
+    if (!fs.lstatSync(file, { throwIfNoEntry: false })?.isFile()) return "";
+    const flag = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0);
+    const text = fs.readFileSync(file, { encoding: "utf8", flag }).trim();
+    return /^\+?\d+$/.test(text) && Number.isSafeInteger(Number(text)) ? text : "";
+  } catch (error) {
+    if (["ENOENT", "ENAMETOOLONG", "ELOOP"].includes(error.code)) return "";
+    throw error;
+  }
+}
+
 function nextSequence(stateDir, thread) {
   const directory = path.join(stateDir, "wbmsg");
   fs.mkdirSync(directory, { recursive: true });
-  const counter = path.join(directory, thread.replaceAll("/", "_") + ".seq");
+  const key = crypto.createHash("sha256").update(thread).digest("hex");
+  const counter = path.join(directory, key + ".seq");
   return withLock(counter + ".lock", () => {
     let text = "";
     try {
       text = fs.readFileSync(counter, "utf8").trim();
     } catch (error) {
       if (error.code !== "ENOENT") throw error;
+      text = readLegacySequence(directory, thread);
     }
     if (text && !/^[+-]?\d+$/.test(text)) throw new TypeError("invalid counter");
     const value = Number(text || 0) + 1;
@@ -251,8 +276,9 @@ const WORDCHARS = new Set(
   "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_" +
   "ßàáâãäåæçèéêëìíîïðñòóôõöøùúûüýþÿÀÁÂÃÄÅÆÇÈÉÊËÌÍÎÏÐÑÒÓÔÕÖØÙÚÛÜÝÞ" + "~-./*?=");
 
-function shlex(text, whitespaceSplit, redirects = false, withMetadata = redirects) {
+function shlex(text, whitespaceSplit, redirects = false, withMetadata = redirects, nativeWindows = false) {
   const punctuation = redirects ? PUNCTUATION + "<>" : PUNCTUATION;
+  const wordChar = (char) => WORDCHARS.has(char) || (nativeWindows && (char === "\\" || char === ":"));
   const chars = Array.from(text);
   const pushback = [];
   let position = 0;
@@ -303,10 +329,10 @@ function shlex(text, whitespaceSplit, redirects = false, withMetadata = redirect
           if (token || quoted) break;
         } else if (next === "#") {
           skipLine();
-        } else if (next === "\\") {
+        } else if (next === "\\" && !nativeWindows) {
           escapedState = "a";
           state = next;
-        } else if (WORDCHARS.has(next)) {
+        } else if (wordChar(next)) {
           token = next;
           leadingTilde = next === "~";
           state = "a";
@@ -339,7 +365,7 @@ function shlex(text, whitespaceSplit, redirects = false, withMetadata = redirect
           substitutionRedirect ||= inner.includes(">");
           token += "`" + inner + "`";
         } else if (next === state) state = "a";
-        else if (next === "\\" && state === '"') {
+        else if (next === "\\" && state === '"' && !nativeWindows) {
           escapedState = state;
           state = next;
         } else token += next;
@@ -362,10 +388,10 @@ function shlex(text, whitespaceSplit, redirects = false, withMetadata = redirect
           }
         } else if (next === "'" || next === '"') {
           state = next;
-        } else if (next === "\\") {
+        } else if (next === "\\" && !nativeWindows) {
           escapedState = "a";
           state = next;
-        } else if (WORDCHARS.has(next) || (whitespaceSplit && !punctuation.includes(next))) {
+        } else if (wordChar(next) || (whitespaceSplit && !punctuation.includes(next))) {
           token += next;
         } else {
           pushback.push(next);
@@ -384,9 +410,11 @@ const punctuationOnly = (token) => [...token].every((char) => PUNCTUATION.includ
 const SHELL_WORD_SEPARATOR = /[\s;|&()$`"']/.source;
 const shellWords = (pattern) => new RegExp(`(?:^|${SHELL_WORD_SEPARATOR})${pattern}(?=$|${SHELL_WORD_SEPARATOR})`);
 const LOOP_WORD = shellWords("(?:while|until)");
-const SLEEP_WORD = shellWords("sleep");
-const GH_WORD = shellWords("gh");
-const GH_RUN_DOWNLOAD = shellWords("gh\\s+run\\s+download");
+const SLEEP_WORD = shellWords("sleep(?:\\.exe)?");
+const GH_WORD = shellWords("gh(?:\\.exe)?");
+const GH_RUN_DOWNLOAD = shellWords("gh(?:\\.exe)?\\s+run\\s+download");
+const executableName = (word) => path.win32.basename(word ?? "").toLowerCase().replace(/\.exe$/, "");
+
 function commandWords(words) {
   let start = 0;
   while (start < words.length) {
@@ -398,10 +426,10 @@ function commandWords(words) {
   return words.slice(start);
 }
 
-function pollsGithub(command) {
+function pollsGithub(command, nativeWindows) {
   if (typeof command !== "string") throw new TypeError("command must be a string");
   const tokens = [];
-  for (const token of shlex(command, false)) {
+  for (const token of shlex(command, false, false, false, nativeWindows)) {
     if (token && punctuationOnly(token)) tokens.push(...token);
     else tokens.push(token);
   }
@@ -424,12 +452,12 @@ function pollsGithub(command) {
   }
   for (const [, words] of commands) {
     const [program, group, operation, ...args] = words;
-    if (program !== "gh") continue;
+    if (executableName(program) !== "gh") continue;
     if (group === "run" && operation === "watch") return POLLING;
     if (group === "pr" && operation === "checks" &&
         args.some((word) => word === "-w" || word === "--watch" || word.startsWith("--watch="))) return POLLING;
   }
-  if (SLEEP_WORD.test(command) && GH_WORD.test(command)) {
+  if (SLEEP_WORD.test(command.toLowerCase()) && GH_WORD.test(command.toLowerCase())) {
     for (const [start, end] of loops) {
       const loopTokens = tokens.slice(start, end);
       if (!loopTokens.includes("do")) continue;
@@ -443,9 +471,9 @@ function pollsGithub(command) {
   return null;
 }
 
-function shellCommands(command) {
+function shellCommands(command, nativeWindows = false) {
   if (typeof command !== "string") throw new TypeError("command must be a string");
-  const tokens = shlex(command, true, false, true).flatMap((word) => word.operator
+  const tokens = shlex(command, true, false, true, nativeWindows).flatMap((word) => word.operator
     ? word.token.match(/&&|\|\||./gs).map((token) => ({ token, operator: true }))
     : [word]);
   const controlWords = new Set(["if", "then", "elif", "else", "fi", "while", "until", "do", "done", "!"]);
@@ -474,7 +502,7 @@ function shellCommands(command) {
 
 // Return git argv, honoring `git -C <directory> ...`.
 function gitCommand(words) {
-  if (!words.length || words[0] !== "git") return [null, null];
+  if (executableName(words[0]) !== "git") return [null, null];
   let argv = words.slice(1);
   let directory = null;
   while (argv.length >= 2 && argv[0] === "-C") {
@@ -491,18 +519,40 @@ function resolveGitContext(event, gitCwd, cdCwd) {
   return resolvePath(cwd);
 }
 
+function branchFromHead(directory) {
+  if (!fs.statSync(directory, { throwIfNoEntry: false })?.isDirectory()) return null;
+  for (let candidate = directory;; candidate = path.dirname(candidate)) {
+    const dotGit = path.join(candidate, ".git");
+    const entry = fs.statSync(dotGit, { throwIfNoEntry: false });
+    if (entry) {
+      let gitDirectory = dotGit;
+      if (!entry.isDirectory()) {
+        if (!entry.isFile()) return null;
+        const target = /^gitdir: (.+)$/.exec(fs.readFileSync(dotGit, "utf8").trim());
+        if (!target) return null;
+        gitDirectory = path.resolve(candidate, target[1]);
+      }
+      const head = path.join(gitDirectory, "HEAD");
+      if (!fs.statSync(head, { throwIfNoEntry: false })?.isFile()) return null;
+      return /^ref: refs\/heads\/(.+)$/.exec(fs.readFileSync(head, "utf8").trim())?.[1] ?? null;
+    }
+    if (candidate === path.dirname(candidate)) return null;
+  }
+}
+
 function currentBranch(directory) {
   const result = spawnSync("git", ["-C", directory, "symbolic-ref", "--quiet", "--short", "HEAD"],
-    { encoding: "utf8", timeout: 2000 });
+    { encoding: "utf8", timeout: 2000, shell: false });
+  if (result.error?.code === "ENOENT") return branchFromHead(directory);
   if (result.error || result.status !== 0) return null;
   return result.stdout.trim();
 }
 
-function protectedBranchGit(command, event) {
-  for (let words of shellCommands(command)) {
+function protectedBranchGit(command, event, nativeWindows) {
+  for (let words of shellCommands(command, nativeWindows)) {
     const cdCwd = words.length >= 4 && words[0] === "cd" && (words[2] === "&&" || words[2] === "||") ? words[1] : null;
     if (cdCwd) words = words.slice(3);
-    const [argv, gitCwd] = gitCommand(words);
+    const [argv, gitCwd] = gitCommand(commandWords(words));
     if (!argv || !argv.length) continue;
     const directory = resolveGitContext(event, gitCwd, cdCwd);
     const operation = argv[0];
@@ -859,7 +909,7 @@ function registeredScheduleAllowed(file, event, input, { thread, codex }) {
 
 function literalShellBody(words) {
   const [program, ...args] = commandWords(words);
-  const name = path.basename(program ?? "");
+  const name = executableName(program);
   if (name === "eval") return args.join(" ");
   if (!["bash", "sh", "zsh", "dash", "ksh"].includes(name)) return undefined;
   const flag = args.findIndex((arg) => /^-[a-zA-Z]*c[a-zA-Z]*$/.test(arg));
@@ -886,7 +936,7 @@ const CODEX_LITERAL_SHELL = /^(?:[ \tA-Za-z0-9_.\/:=+-]|'[^']*'|"[^"$`\\!\r\n]*"
 const TIMEOUT_DURATION = /^(?:\d+(?:\.\d*)?|\.\d+)[smhd]?$/;
 
 function withoutTimeout(words) {
-  if (path.basename(words[0] ?? "") !== "timeout") return words;
+  if (executableName(words[0]) !== "timeout") return words;
   let index = 1;
   while (words[index]?.startsWith("-")) {
     const flag = words[index++];
@@ -953,8 +1003,8 @@ function readCodexExec(tokens, legacy) {
   const offset = cdPrefix ? 3 : 0;
   const [program, ...args] = withoutTimeout(commandWords(words.slice(offset)));
   const isExec = (word) => word === "exec" || word === "e";
-  if (path.basename(program ?? "") !== "codex") {
-    if (path.basename(program ?? "") === "timeout" && args.some((word) => path.basename(word) === "codex") &&
+  if (!isCodexProgram(program)) {
+    if (executableName(program) === "timeout" && args.some(isCodexProgram) &&
         args.some(isExec)) return { uncertain: true };
     return undefined;
   }
@@ -967,7 +1017,9 @@ function readCodexExec(tokens, legacy) {
   const prompt = child.rest[0] === "--" ? child.rest.slice(1) : child.rest;
   const literal = cdPrefix ? words.slice(3) : words;
   const timeout = ["timeout", "/usr/bin/timeout"].includes(literal[0]) && TIMEOUT_DURATION.test(literal[1] ?? "");
-  const direct = ["codex", "/usr/bin/codex", "/usr/local/bin/codex"].includes(literal[timeout ? 2 : 0]);
+  const executable = literal[timeout ? 2 : 0];
+  const direct = ["codex", "/usr/bin/codex", "/usr/local/bin/codex"].includes(executable) ||
+    (windows && /^codex(?:\.exe)?$/i.test(executable ?? ""));
   const mcpFeaturesDisabled = CODEX_MCP_FEATURES.every((feature) => child.disabled.includes(feature));
   const sandbox = child.sandbox ?? root.sandbox;
   const sandboxConflict = !legacy && (root.sandboxConflict || child.sandboxConflict ||
@@ -981,13 +1033,18 @@ function readCodexExec(tokens, legacy) {
       (cdPrefix && words[2] !== "&&") || tokens.slice(offset).some(({ operator }) => operator) };
 }
 
-function readCodexExecCommand(command, legacy) {
-  if (!command.includes("codex")) return undefined;
-  const source = legacy ? command.trimStart().replace(/\n+$/, "") : command.replace(/^[ \t\n]+|\n+$/g, "");
-  const [header, ...body] = source.split("\n");
+function isCodexProgram(word) {
+  return executableName(word) === "codex";
+}
+
+function readCodexExecCommand(command, legacy, nativeWindows) {
+  if (!command.toLowerCase().includes("codex")) return undefined;
+  let source = (legacy ? command.trimStart() : command.replace(/^[ \t\r\n]+/, "")).replace(/(?:\r?\n)+$/, "");
+  if (nativeWindows) source = source.replace(/^&[ \t]*/, "");
+  const [header, ...body] = source.split(/\r?\n/);
   let call;
   try {
-    const tokens = shlex(header, true, true);
+    const tokens = shlex(header, true, true, true, nativeWindows);
     const redirect = tokens.findIndex(({ operator, token }) => operator && token === "<<");
     if (redirect !== -1) {
       call = readCodexExec(tokens.slice(0, redirect), legacy);
@@ -1011,7 +1068,7 @@ function readCodexExecCommand(command, legacy) {
     // A positional brief can span lines. The standalone lexer below handles it.
   }
   try {
-    call = readCodexExec(shlex(source, true, true), legacy);
+    call = readCodexExec(shlex(source, true, true, true, nativeWindows), legacy);
     if (call?.clean) call.clean = CODEX_LITERAL_SHELL.test(source) && call.brief !== "-" && !CODEX_EXEC_SUBCOMMANDS.has(call.brief);
     return call;
   } catch {
@@ -1198,7 +1255,7 @@ function auditBrowserCall(stateFile, event, input, profile, tool, decision, work
   try {
     const directory = path.dirname(path.dirname(stateFile));
     fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
-    fs.chmodSync(directory, 0o700);
+    if (!windows) fs.chmodSync(directory, 0o700);
     const entry = {
       ts: new Date().toISOString(), session_id: event.session_id, agent_id: event.agent_id ?? null,
       role: worker ? "worker" : "manager", cwd: event.cwd ?? process.cwd(), profile,
@@ -1211,10 +1268,9 @@ function auditBrowserCall(stateFile, event, input, profile, tool, decision, work
     if (entry.url) entry.url = entry.url.replace(/^(\s*[a-z][a-z0-9+.-]*:[/\\]*)([^/?#\\]*@)/i, "$1[redacted]@");
     // A single printable key can insert literal text, unlike a named key such as Enter.
     if (entry.action === "press" && entry.key && [...entry.key].length === 1) entry.key = "[redacted]";
-    const flags = fs.constants.O_WRONLY | fs.constants.O_APPEND | fs.constants.O_CREAT | fs.constants.O_NOFOLLOW;
-    const fd = fs.openSync(path.join(directory, "browser-audit.jsonl"), flags, 0o600);
+    const fd = openAuditFile(path.join(directory, "browser-audit.jsonl"));
     try {
-      fs.fchmodSync(fd, 0o600);
+      if (!windows) fs.fchmodSync(fd, 0o600);
       fs.writeFileSync(fd, JSON.stringify(entry) + "\n");
     } finally {
       fs.closeSync(fd);
@@ -1222,6 +1278,14 @@ function auditBrowserCall(stateFile, event, input, profile, tool, decision, work
   } catch {
     // Audit is best-effort and cannot change the policy decision.
   }
+}
+
+function openAuditFile(file) {
+  const { O_WRONLY, O_APPEND, O_CREAT, O_NOFOLLOW } = fs.constants;
+  if (windows && fs.lstatSync(file, { throwIfNoEntry: false })?.isSymbolicLink()) {
+    throw new Error("Refusing a symlinked audit file");
+  }
+  return fs.openSync(file, O_WRONLY | O_APPEND | O_CREAT | (windows ? 0 : O_NOFOLLOW), 0o600);
 }
 
 function policyStateDirectory() {
@@ -1248,10 +1312,12 @@ function appendDenial(host, tool, rule, role, { cwd, rawModel, workers, event })
     const directory = path.join(policyStateDirectory(), "denials");
     fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
     const entry = { time, host, tool: typeof tool === "string" ? tool : "unknown", rule, role, model, lane };
-    fs.appendFileSync(path.join(directory, `${time.slice(0, 10)}.jsonl`), JSON.stringify(entry) + "\n", {
-      mode: 0o600,
-      flag: fs.constants.O_WRONLY | fs.constants.O_APPEND | fs.constants.O_CREAT | fs.constants.O_NOFOLLOW,
-    });
+    const fd = openAuditFile(path.join(directory, `${time.slice(0, 10)}.jsonl`));
+    try {
+      fs.writeFileSync(fd, JSON.stringify(entry) + "\n");
+    } finally {
+      fs.closeSync(fd);
+    }
   } catch {
     // A logging failure must never affect a tool decision.
   }
@@ -1435,8 +1501,13 @@ function hasOutputRedirect(tokens, allowMemoryRedirect) {
   });
 }
 
+function expandHome(file) {
+  const prefix = windows ? /^(?:~|\$HOME|\$\{HOME\})(?=[\\/]|$)/i : /^(?:~|\$HOME|\$\{HOME\})(?=\/|$)/;
+  return file.replace(prefix, () => os.homedir());
+}
+
 function registeredPath(file, cwd) {
-  const expanded = file.replace(/^(?:~|\$HOME|\$\{HOME\})(?=\/|$)/, () => os.homedir());
+  const expanded = expandHome(file);
   return resolvePath(path.resolve(cwd, expanded));
 }
 
@@ -1451,7 +1522,7 @@ function isStartupSkillRead(tool, args, cwd, host) {
   const filePath = isDict(args) ? args[host === "claude" ? "file_path" : "Path"] : undefined;
   if (host === "claude" && tool === "Read") {
     if (typeof filePath !== "string" || !filePath.trim() || filePath.includes("\0")) return false;
-    const expanded = filePath.startsWith("~/") ? path.join(os.homedir(), filePath.slice(2)) : filePath;
+    const expanded = /^~[\\/]/.test(filePath) ? expandHome(filePath) : filePath;
     resolvedTarget = resolvePath(path.resolve(cwd, expanded));
   } else if (host === "antigravity" && tool === "read_file") {
     if (typeof filePath !== "string" || !filePath.trim() || filePath.includes("\0") || !path.isAbsolute(filePath)) return false;
@@ -1497,15 +1568,15 @@ function protectedJobPath(workers) {
 }
 
 const FILE_MUTATIONS = new Set(["chmod", "chown", "chgrp", "mkdir", "mv", "rm", "rmdir", "tee", "touch", "truncate", "unlink"]);
-function shellWritesJobPath(command, cwd, isProtected) {
+function shellWritesJobPath(command, cwd, isProtected, nativeWindows = false) {
   try {
     const directories = new Set([cwd]);
-    for (const words of shellCommands(command)) {
+    for (const words of shellCommands(command, nativeWindows)) {
       const statement = afterCdPrefix(words);
       const here = statement === words ? cwd : registeredPath(words[1], cwd);
       directories.add(here);
       const [program, ...args] = commandWords(statement);
-      const name = path.basename(program ?? "");
+      const name = executableName(program);
       if (name === "cd" && args.length === 1) {
         cwd = registeredPath(args[0], here);
         directories.add(cwd);
@@ -1524,7 +1595,7 @@ function shellWritesJobPath(command, cwd, isProtected) {
         if (args.some((file) => !file.startsWith("-") && isProtected(file, here, ["mv", "rm", "rmdir"].includes(name)))) return true;
       }
     }
-    const tokens = shlex(command, true, true);
+    const tokens = shlex(command, true, true, true, nativeWindows);
     return tokens.some(({ token, operator }, index) => operator && OUTPUT_REDIRECT.test(token) &&
       !tokens[index + 1]?.operator && [...directories].some((directory) => isProtected(tokens[index + 1]?.token, directory)));
   } catch {
@@ -1627,6 +1698,12 @@ const STANDALONE_SHELL = new RegExp(String.raw`^[ \t]*([a-z-]+)(?:[ \t]+${STANDA
 // Git and ripgrep can run helpers configured outside the command line.
 const LOCAL_READS = new Set(["cat", "grep", "head", "ls", "pwd", "tail", "wc"]);
 
+// Use a small literal subset for native Windows shells. A Bash parse cannot
+// establish that PowerShell expressions or cmd.exe expansions are read-only.
+const WINDOWS_LITERAL_WORD = String.raw`(?:[A-Za-z0-9_./\\:~+=-]+|'[A-Za-z0-9 _./\\:~+=,?-]*'|"[A-Za-z0-9 _./\\:~+=,?-]*")`;
+const WINDOWS_STANDALONE = new RegExp(String.raw`^[ \t]*([a-z.-]+)(?:[ \t]+${WINDOWS_LITERAL_WORD})*[ \t]*(?![\s\S])`, "i");
+const WINDOWS_READS = new Set([...LOCAL_READS, "get-content", "get-childitem", "get-location"]);
+
 function mutatingBash(command, allowMemoryRedirect = false) {
   let commands;
   try {
@@ -1636,11 +1713,13 @@ function mutatingBash(command, allowMemoryRedirect = false) {
     return true; // A parse failure cannot establish that the command is read-only.
   }
   for (const words of commands) {
-    const [argv] = gitCommand(words);
+    const statement = commandWords(afterCdPrefix(words));
+    const [argv] = gitCommand(statement);
     if (argv && MUTATING_GIT.has(argv[0])) return true;
-    const [program, operation, ...args] = commandWords(words[0] === "cd" && words[2] === "&&" ? words.slice(3) : words);
+    const [executable, operation, ...args] = statement;
+    const program = executableName(executable);
     if (["tee", "rm", "mv", "cp", "mkdir", "touch", "chmod"].includes(program) ||
-        (program && path.basename(program) === "ostrom-goal") ||
+        program === "ostrom-goal" ||
         (program === "sed" && words.some((word) => word === "-i" || word.startsWith("-i"))) ||
         (["npm", "pnpm", "yarn"].includes(program) && ["install", "publish"].includes(operation)) ||
         (program === "pip" && operation === "install") ||
@@ -1650,18 +1729,18 @@ function mutatingBash(command, allowMemoryRedirect = false) {
   return false;
 }
 
-function classifyBash(command, event, manager) {
+function classifyBash(command, event, manager, nativeWindows) {
   try {
-    const branch = protectedBranchGit(command, event);
+    const branch = protectedBranchGit(command, event, nativeWindows);
     if (branch) return [branch, RULE.protectedBranch];
-    const polling = pollsGithub(command);
+    const polling = pollsGithub(command, nativeWindows);
     if (polling) return [polling, RULE.polling];
   } catch {
     // A tokenization error leaves the text-based decision in place.
   }
   // Scan the full text for waits and artifact downloads, including shell substitutions.
-  if (LOOP_WORD.test(command) && SLEEP_WORD.test(command)) return [`${SLEEP_LOOP} Use watch_pull_request for GitHub waits.`, RULE.sleepLoop];
-  if (manager && GH_RUN_DOWNLOAD.test(command.replace(/["']/g, ""))) return [CI_DOWNLOAD, RULE.ciDownload];
+  if (LOOP_WORD.test(command) && SLEEP_WORD.test(command.toLowerCase())) return [`${SLEEP_LOOP} Use watch_pull_request for GitHub waits.`, RULE.sleepLoop];
+  if (manager && GH_RUN_DOWNLOAD.test(command.toLowerCase().replace(/["']/g, ""))) return [CI_DOWNLOAD, RULE.ciDownload];
   return [];
 }
 
@@ -1856,10 +1935,12 @@ async function main() {
     // Never carry an approval or browser grant over to a different native Codex turn.
     const codexTurnMatches = () => !codexManager || Boolean(managerState.turn && managerState.turn === event.turn_id);
     const workApproved = () => managerState.approved && codexTurnMatches();
-    const isShell = agy ? tool === "run_command" : tool === "Bash" || (codexManager && tool === "exec_command");
+    const powerShell = tool === "PowerShell" || tool === "powershell";
+    const nativeWindowsShell = powerShell || (windows && codex && tool === "exec_command");
+    const isShell = powerShell || (agy ? tool === "run_command" : tool === "Bash" || (codexManager && tool === "exec_command"));
     const shellTool = isShell || (codex && tool === "exec_command");
     const shellInput = isDict(args) ? args : {};
-    const command = agy ? shellInput.CommandLine
+    const command = agy && !powerShell ? shellInput.CommandLine
       : codex && tool === "exec_command" ? shellInput.command ?? shellInput.cmd : shellInput.command;
     const shellCommand = typeof command === "string" ? command : "";
     const suppliedCwd = shellInput.workdir ?? shellInput.Cwd ?? event.cwd;
@@ -1885,19 +1966,23 @@ async function main() {
     // Read-only Antigravity Workers retain the shipped shell and dispatch policy.
     const legacyCodex = agy && !agyManager && shellTool && shellCommand.includes("codex") &&
       await readOnlyWorker(workers, event, agy, agyManager, agyThread);
-    const codexCall = shellTool ? readCodexExecCommand(shellCommand, legacyCodex) : undefined;
+    const codexCall = shellTool ? readCodexExecCommand(shellCommand, legacyCodex, nativeWindowsShell) : undefined;
     const shellEvent = { ...event, cwd: callCwd };
     if (codexCall?.unsafeSandbox) {
       emitPreToolUse(...codexExecDispatch(codexCall, workers, shellEvent));
       return;
     }
-    const cleanCodexReview = mainLoop && !workerContext && isCleanReadOnlyCodexExec(codexCall, workers, shellEvent);
-    const standaloneProgram = isShell ? STANDALONE_SHELL.exec(shellCommand)?.[1] : undefined;
+    const windowsProgram = nativeWindowsShell ? WINDOWS_STANDALONE.exec(shellCommand)?.[1].toLowerCase() : undefined;
+    const cleanCodexReview = mainLoop && !workerContext && (!nativeWindowsShell ||
+      (/^codex(?:\.exe)?$/.test(windowsProgram ?? "") && !shellCommand.includes("\\"))) &&
+      isCleanReadOnlyCodexExec(codexCall, workers, shellEvent);
+    const standaloneProgram = nativeWindowsShell ? windowsProgram : isShell ? STANDALONE_SHELL.exec(shellCommand)?.[1] : undefined;
+    const localRead = (nativeWindowsShell ? WINDOWS_READS : LOCAL_READS).has(standaloneProgram);
     const managerGoalCommand = mainLoop && !workerContext && standaloneProgram === "ostrom-goal";
     const managerGithubRead = mainLoop && !workerContext && isShell && isOneShotGithubRead(shellCommand);
     if (codexManager && isShell && !managerState.worker && !workApproved() && !managerGoalCommand && !managerGithubRead &&
-        !cleanCodexReview && !isReadOnlyWorkbenchCommand(shellCommand) && !LOCAL_READS.has(standaloneProgram)) {
-      const [shellReason, shellRule] = classifyBash(shellCommand, event, false);
+        !cleanCodexReview && !isReadOnlyWorkbenchCommand(shellCommand) && !localRead) {
+      const [shellReason, shellRule] = classifyBash(shellCommand, shellEvent, false, nativeWindowsShell);
       if (shellReason) emitPreToolUse("deny", shellReason, shellRule);
       else emitPreToolUse("deny", "Enrolled Codex Managers need `Manager work approval: <link>` at the start " +
         "of the turn for other shell work. Allowed standalone commands are cat, grep, head, ls, pwd, tail, wc, ostrom-goal, " +
@@ -1916,7 +2001,10 @@ async function main() {
     const agyManagementWrite = agyManagementTool && !agyManagementRead;
     const agyStateWrite = agyManagementWrite;
     const isPatch = codex && tool === "apply_patch";
-    const shellWrite = shellTool && !cleanCodexReview && mutatingBash(shellCommand);
+    const shellWrite = shellTool && !cleanCodexReview && (nativeWindowsShell
+      ? !localRead && !isReadOnlyWorkbenchCommand(shellCommand) &&
+        !(/^[ \t]*gh[ \t]+(?:pr|issue|run)[ \t]/.test(shellCommand) && isOneShotGithubRead(shellCommand))
+      : mutatingBash(shellCommand));
     if ((isEdit || agyStateWrite || isPatch || shellWrite) &&
         await readOnlyWorker(workers, event, agy, agyManager, agyThread)) {
       emitPreToolUse("deny", "Read-only Workers cannot edit files or run shell commands that change files or state.", RULE.readOnlyWorker);
@@ -1928,7 +2016,7 @@ async function main() {
       ? patchPaths(typeof args === "string" ? args : shellInput.command)?.some((file) => isJobPath(file, callCwd))
       : isEdit ? [shellInput.file_path, shellInput.notebook_path, shellInput.TargetFile, shellInput.Path, shellInput.path]
         .some((file) => isJobPath(file, callCwd, true))
-        : shellTool && shellWritesJobPath(shellCommand, callCwd, isJobPath);
+        : shellTool && shellWritesJobPath(shellCommand, callCwd, isJobPath, nativeWindowsShell);
     if (protectedWrite && (workerContext || !mainLoop ||
         (agyThread ?? await t3Thread(process.env.T3CODE_THREAD_ID?.trim()))?.relationship === "subagent")) {
       emitPreToolUse("deny", "Workers cannot change the installed one-shot job policy, registry, or claims.", RULE.oneShotState);
@@ -2062,10 +2150,11 @@ async function main() {
       }
     }
     if (enforceManager && !decision && isShell && shellWrite && !managerGoalCommand && !managerGithubRead &&
-        (host !== "claude" || mutatingBash(shellCommand, true))) {
+        (host !== "claude" || nativeWindowsShell || mutatingBash(shellCommand, true))) {
       decision = "deny";
       rule = RULE.managerShellWrite;
-      reason = managerGateReason("A Bash command that changes files or state", stateFile);
+      reason = managerGateReason(nativeWindowsShell ? "A shell command outside the Windows read allowlist" :
+        "A Bash command that changes files or state", stateFile);
     }
     if (!decision && typeof tool === "string" && tool.endsWith("t3_thread_send")) {
       if (mainLoop && !workerContext && /^(?:mcp__t3_code(?:_direct)?__)?t3_thread_send$/.test(normalizedTool) &&
@@ -2111,8 +2200,8 @@ async function main() {
       } else [decision, reason, rule] = workerDispatch(workers, event, {
         model, named: usesNamed ? subagentType : undefined, brief: prompt, forceOpus: true, isolation,
       });
-    } else if (!decision && isShell && !managerGoalCommand) {
-      [reason, rule] = classifyBash(shellCommand, agy ? { cwd: dict(args).Cwd ?? event.cwd } : event, mainLoop);
+    } else if (!decision && shellTool && !managerGoalCommand) {
+      [reason, rule] = classifyBash(shellCommand, shellEvent, mainLoop, nativeWindowsShell);
       if (reason) decision = "deny";
     }
   } catch {
