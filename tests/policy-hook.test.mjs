@@ -2295,6 +2295,134 @@ describe("policy hook", () => {
       assert.equal(antigravity(launch, env).decision, "deny");
     });
 
+    function openBackgroundWorkDatabase() {
+      const db = new DatabaseSync(database);
+      db.exec(`
+        CREATE TABLE orchestration_v2_projection_subagents (
+          subagent_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, run_id TEXT,
+          origin TEXT NOT NULL, status TEXT NOT NULL, payload_json TEXT NOT NULL
+        );
+        CREATE TABLE orchestration_v2_projection_runs (
+          run_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, status TEXT NOT NULL, payload_json TEXT NOT NULL
+        );
+        CREATE TABLE orchestration_v2_projection_messages (message_id TEXT PRIMARY KEY, run_id TEXT);
+      `);
+      return db;
+    }
+
+    test("an Antigravity Manager cannot ask a question while async delegates are active", () => {
+      const db = openBackgroundWorkDatabase();
+      try {
+        const insert = db.prepare(`INSERT INTO orchestration_v2_projection_subagents
+          (thread_id, origin, status, payload_json) VALUES (?, ?, ?, ?)`);
+        const finish = db.prepare("UPDATE orchestration_v2_projection_subagents SET status = ? WHERE status = ?");
+        const ask = { name: "ask_question" };
+        const asyncDelegate = '{"completionWake":"always"}';
+        for (const status of ["completed", "failed", "cancelled", "interrupted"]) {
+          insert.run(manager, "app_owned", status, asyncDelegate);
+        }
+        insert.run("another-thread", "app_owned", "running", asyncDelegate);
+        insert.run(manager, "provider_native", "running", "{}");
+        insert.run(manager, "app_owned", "running", '{"completionWake":"settled_only"}');
+        assert.deepEqual(antigravity(ask, env), { decision: "allow" });
+        for (const status of ["pending", "starting", "running", "waiting"]) {
+          insert.run(manager, "app_owned", status, asyncDelegate);
+          const result = antigravity(ask, env);
+          assert.equal(result.decision, "deny", status);
+          assert.match(result.reason, /End your turn and ask after it finishes\./);
+          assert.equal(denialEntries().at(-1).rule, "antigravity-ask-question");
+          finish.run("completed", status);
+        }
+        assert.deepEqual(antigravity(ask, env), { decision: "allow" });
+      } finally {
+        db.close();
+      }
+    });
+
+    test("an Antigravity Manager cannot ask a question while a delegate completion notice can still steer", () => {
+      const db = openBackgroundWorkDatabase();
+      try {
+        const ask = { name: "ask_question" };
+        const task = db.prepare("INSERT OR REPLACE INTO orchestration_v2_projection_subagents VALUES (?, ?, ?, ?, ?, ?)");
+        const setTask = (status, state) => task.run("task", manager, "owner", "app_owned", status, JSON.stringify({
+          completionWake: "always", completionDelivery: { state, observedByRunId: null },
+        }));
+        const run = db.prepare("INSERT OR REPLACE INTO orchestration_v2_projection_runs VALUES (?, ?, ?, ?)");
+        const expectDenied = () => {
+          assert.equal(antigravity(ask, env).decision, "deny");
+          assert.equal(denialEntries().at(-1).rule, "antigravity-ask-question");
+        };
+        for (const status of ["completed", "failed"]) {
+          setTask(status, "pending");
+          expectDenied();
+          for (const state of ["delivered", "acknowledged", "disposed"]) {
+            setTask(status, state);
+            assert.deepEqual(antigravity(ask, env), { decision: "allow" }, `${status}: ${state}`);
+          }
+        }
+
+        run.run("owner", manager, "completed", JSON.stringify({
+          delegatedCompletion: { disposition: "open", delivery: { messageId: "notice", taskIds: ["task"] } },
+        }));
+        setTask("completed", "claimed");
+        expectDenied();
+        db.prepare("INSERT INTO orchestration_v2_projection_messages VALUES (?, ?)").run("notice", "wake");
+        run.run("wake", manager, "queued", '{"userMessageId":"notice"}');
+        expectDenied();
+        run.run("wake", manager, "running", '{"userMessageId":"other-message"}');
+        expectDenied();
+        run.run("wake", manager, "running", '{"userMessageId":"notice"}');
+        assert.deepEqual(antigravity(ask, env), { decision: "allow" });
+      } finally {
+        db.close();
+      }
+    });
+
+    test("an Antigravity Manager cannot ask a question while an open PR is watched", () => {
+      const db = openBackgroundWorkDatabase();
+      const ask = { name: "ask_question" };
+      try {
+        const update = db.prepare("UPDATE orchestration_v2_projection_threads SET payload_json = ? WHERE thread_id = ?");
+        const setLinks = (pullRequests) => update.run(JSON.stringify({
+          lineage: { relationshipToParent: null, parentThreadId: null }, pullRequests,
+        }), manager);
+        const watch = { startedAt: "2026-01-01T00:00:00Z" };
+        setLinks([{ watch, snapshot: { state: "open" } }]);
+        assert.equal(antigravity(ask, env).decision, "deny");
+        assert.equal(denialEntries().at(-1).rule, "antigravity-ask-question");
+        setLinks([{ watch }]);
+        assert.equal(antigravity(ask, env).decision, "deny");
+        assert.deepEqual(antigravity(ask, { ...env, T3CODE_THREAD_ID: child }), { decision: "allow" });
+        setLinks([
+          { snapshot: { state: "open" } },
+          { watch, snapshot: { state: "merged" } },
+          { watch, snapshot: { state: "closed" } },
+          { watch, source: "stack-dismissed", snapshot: { state: "open" } },
+        ]);
+        assert.deepEqual(antigravity(ask, env), { decision: "allow" });
+      } finally {
+        db.close();
+      }
+      fs.writeFileSync(database, "not a database");
+      assert.deepEqual(antigravity(ask, env), { decision: "allow" });
+      fs.unlinkSync(database);
+      assert.deepEqual(antigravity(ask, env), { decision: "allow" });
+    });
+
+    test("an Antigravity question can proceed when the SQLite read times out", () => {
+      const db = openBackgroundWorkDatabase();
+      try {
+        db.prepare("INSERT INTO orchestration_v2_projection_subagents VALUES (?, ?, ?, ?, ?, ?)")
+          .run("task", manager, null, "app_owned", "running", '{"completionWake":"always"}');
+        const ask = { name: "ask_question" };
+        assert.equal(antigravity(ask, env).decision, "deny");
+        db.exec("BEGIN EXCLUSIVE");
+        assert.deepEqual(antigravity(ask, env), { decision: "allow" });
+      } finally {
+        db.close();
+      }
+    });
+
     test("a short SQLite lock does not hide an enrolled Manager", async () => {
       const lock = new Worker(`
         const { DatabaseSync } = require("node:sqlite");
