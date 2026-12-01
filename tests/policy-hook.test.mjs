@@ -2456,20 +2456,60 @@ describe("policy hook", () => {
         "rm -rf ~/.local/state/agent-workbench/*",
         `mv ${shellQuote(state)} old-state`, `cd ${shellQuote(personal)} && sed -i 's/x/y/' workers.yml`,
         `cd ${shellQuote(personal)} && printf x > workers.yml`, `cp -t ${shellQuote(personal)} workers.yml`,
+        `cd ${shellQuote(personal)} && printf x > workers.d/example.yml`,
+        `cd ${shellQuote(personal)} && rm automations.d/*.yml`,
+        `mv ${shellQuote(path.join(personal, "workers.d"))} old-fragments`,
         `bash -c ${shellQuote(`rm -rf ${shellQuote(claims)}`)}`,
       ]) assert.match(shell(command).reason, expected, command);
-      for (const command of [`cat ${shellQuote(workers)}`, `cp ${shellQuote(workers)} /tmp/worker-snapshot`, "touch notes.md"]) {
+      for (const command of [`cat ${shellQuote(workers)}`, `cp ${shellQuote(workers)} /tmp/worker-snapshot`,
+        `cat ${shellQuote(path.join(personal, "automations.d/example.yml"))}`,
+        `touch ${shellQuote(path.join(personal, "workers.docs/example.yml"))}`, "touch notes.md"]) {
         assert.deepEqual(shell(command), { decision: "allow" }, command);
       }
       assert.match(antigravity(edit("write_to_file", path.join(personal, "workers.yml")), workerEnv).reason, expected);
       assert.match(antigravity({ name: "delete_file", args: { Path: claims } }, workerEnv).reason, expected);
 
-      const command = `*** Begin Patch\n*** Add File: ${path.join(personal, "automations.yml")}\n+content\n*** End Patch`;
-      const result = run(JSON.stringify({ hook_event_name: "PreToolUse", tool_name: "apply_patch",
-        session_id: "worker-patch", tool_input: { command } }), {
-        env: { ...process.env, ...workerEnv }, args: ["--host", "codex", "--workers", workers],
-      });
-      assert.match(JSON.parse(result.stdout).hookSpecificOutput.permissionDecisionReason, expected);
+      for (const file of ["automations.yml", "workers.d/example.yml", "automations.d/example.yml"]) {
+        const target = path.join(personal, file);
+        assert.match(antigravity(edit("write_to_file", target), workerEnv).reason, expected);
+        const command = `*** Begin Patch\n*** Add File: ${target}\n+content\n*** End Patch`;
+        const result = run(JSON.stringify({ hook_event_name: "PreToolUse", tool_name: "apply_patch",
+          session_id: "worker-patch", tool_input: { command } }), {
+          env: { ...process.env, ...workerEnv }, args: ["--host", "codex", "--workers", workers],
+        });
+        assert.match(JSON.parse(result.stdout).hookSpecificOutput.permissionDecisionReason, expected);
+      }
+    });
+
+    test("Worker policy writes resolve a directory link before POSIX parent traversal", (t) => {
+      const home = path.join(directory, "home");
+      const nested = path.join(home, ".agents/skills/workbench-personal/workers.d/nested");
+      const alias = path.join(directory, "linked-directory");
+      fs.mkdirSync(nested, { recursive: true });
+      try {
+        fs.symlinkSync(nested, alias, windows ? "junction" : "dir");
+      } catch (error) {
+        if (!["EPERM", "EACCES", "ENOSYS", "ENOTSUP"].includes(error.code)) throw error;
+        return t.skip(`symlinks unavailable: ${error.code}`);
+      }
+      const workerEnv = { ...env, HOME: home, USERPROFILE: home, T3CODE_THREAD_ID: writer };
+      const target = windows ? path.join(alias, "example.yml") : `${alias}/../example.yml`;
+      assert.match(antigravity(edit("write_to_file", target), workerEnv).reason, /cannot change the installed one-shot job policy/);
+    });
+
+    test("Worker policy writes resolve a dangling file link", (t) => {
+      const home = path.join(directory, "home");
+      const target = path.join(home, ".agents/skills/workbench-personal/automations.d/new.yml");
+      const alias = path.join(directory, "linked-file");
+      fs.mkdirSync(path.dirname(target), { recursive: true });
+      try {
+        fs.symlinkSync(windows ? target : path.relative(directory, target), alias, "file");
+      } catch (error) {
+        if (!["EPERM", "EACCES", "ENOSYS", "ENOTSUP"].includes(error.code)) throw error;
+        return t.skip(`symlinks unavailable: ${error.code}`);
+      }
+      const workerEnv = { ...env, HOME: home, USERPROFILE: home, T3CODE_THREAD_ID: writer };
+      assert.match(antigravity(edit("write_to_file", alias), workerEnv).reason, /cannot change the installed one-shot job policy/);
     });
 
     test("Antigravity Managers can record goals with standalone counted commands", () => {

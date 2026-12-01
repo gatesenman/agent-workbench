@@ -28,6 +28,7 @@ export const VERSION = "1";
 export const RELEASE = "0.2.57";
 const SOURCE = "onsager-ai/agent-workbench";
 const WORKERS_SOURCE_MISSING = "regeneration needs workers.yml restored";
+const serializeWorkers = (bundle) => Buffer.from(dumps(bundle, { indent: 2 }) + "\n");
 const BEGIN = Buffer.from("<!-- BEGIN agent-workbench -->");
 const END = Buffer.from("<!-- END agent-workbench -->");
 const PERSONAL_BEGIN = Buffer.from("<!-- BEGIN agent-workbench personal -->");
@@ -418,15 +419,62 @@ export function resolveWorkerConfig(config) {
   return result;
 }
 
-export function workerBundle(distributed, overlays = [], home = null) {
-  const load = (file) => {
+const FRAGMENT_POLICY_KEYS = ["schedules", "manager_threads", "manager_model_pairs"];
+
+function personalWorkerConfig(personal, fragments, load) {
+  const config = present(personal) ? load(personal) : {};
+  if (!fragments.length) return config;
+  const sources = [[personal, config.policy ?? {}], ...fragments.map((file) => [file, load(file, true).policy])];
+  config.policy ??= {};
+  for (const key of FRAGMENT_POLICY_KEYS) {
+    const seen = new Map();
+    let combined;
+    for (const [file, policy] of sources) {
+      if (!has(policy, key)) continue;
+      combined ??= [];
+      for (const entry of policy[key]) {
+        let identities;
+        if (key === "schedules") {
+          identities = [["thread and name", [entry.thread, entry.name]]];
+          if (has(entry, "task_id")) identities.push(["task_id", entry.task_id]);
+        } else if (key === "manager_model_pairs") {
+          identities = [["thread and model", [entry.thread, entry.model]]];
+        } else {
+          identities = [["thread", entry]];
+        }
+        for (const [kind, value] of identities) {
+          const identity = JSON.stringify([kind, value]);
+          if (seen.has(identity)) {
+            throw new Conflict(`duplicate policy.${key} ${kind} ${JSON.stringify(value)} in ${file}; already listed in ${seen.get(identity)}`);
+          }
+          seen.set(identity, file);
+        }
+        combined.push(entry);
+      }
+    }
+    if (combined) config.policy[key] = combined;
+  }
+  return config;
+}
+
+export function workerBundle(distributed, overlays = [], home = null, { personal, fragments = [] } = {}) {
+  const load = (file, fragment = false) => {
     let config;
     try {
       config = parseWorkersYaml(read(file).toString("utf8"));
     } catch (error) {
       throw new Conflict(`invalid YAML in ${file}: ${error.message}; correct the file and rerun the command`);
     }
-    validateWorkerShape(config);
+    if (fragment) {
+      try {
+        keys(config, ["version", "policy"], "workers fragment");
+        keys(config.policy, FRAGMENT_POLICY_KEYS, "fragment policy");
+        validateWorkerShape(config);
+      } catch (error) {
+        if (!(error instanceof Conflict)) throw error;
+        throw new Conflict(`${file}: ${error.message}`);
+      }
+    } else validateWorkerShape(config);
     if (has(config, "version") && config.version !== 2) throw new Conflict(`${file}: version must be 2; correct the file and rerun the command`);
     const profiles = has(config, "profiles") ? config.profiles : {};
     keys(profiles, profiles, "profiles");
@@ -443,6 +491,7 @@ export function workerBundle(distributed, overlays = [], home = null) {
     return config;
   };
   let config = load(distributed);
+  if (personal) config = mergeWorkers(config, personalWorkerConfig(personal, fragments, load));
   for (const overlay of overlays) if (present(overlay)) config = mergeWorkers(config, load(overlay));
   if (config.version !== 2) throw new Conflict("workers version must be 2; update workers.yml");
   const base = {};
@@ -1000,6 +1049,7 @@ export class Setup {
     this.models = path.join(orchestration, "workers.yml");
     this.personal = at(".agents/skills/workbench-personal");
     this.personalWorkers = path.join(this.personal, "workers.yml");
+    this.personalWorkersDir = path.join(this.personal, "workers.d");
     this.personalInstructions = path.join(this.personal, "AGENTS.md");
     this.gemini = at(".gemini/AGENTS.md");
     this.workersPath = path.join(this.root, "workers.json");
@@ -1070,14 +1120,26 @@ export class Setup {
     return path.join(this.agents, name + ".md");
   }
 
-  workersBundle({ config = true } = {}) {
+  personalWorkerFragments() {
+    inspect(this.personalWorkersDir, this.home, { directory: true });
+    if (!present(this.personalWorkersDir)) return [];
+    const files = fs.readdirSync(this.personalWorkersDir, { withFileTypes: true })
+      .filter((entry) => entry.name.endsWith(".yml") && !entry.isDirectory())
+      .map((entry) => path.join(this.personalWorkersDir, entry.name)).sort();
+    for (const file of files) inspect(file, this.home);
+    return files;
+  }
+
+  workersBundle({ config = true, fragments } = {}) {
     inspect(this.models, this.home);
     inspect(this.personalWorkers, this.home);
     if (present(this.override)) {
       inspect(this.override, isRelativeTo(this.override, this.home) ? this.home : path.dirname(this.override));
     }
     if (!config || !present(this.models)) return null;
-    return workerBundle(this.models, [this.personalWorkers, this.override], this.home);
+    return workerBundle(this.models, [this.override], this.home, {
+      personal: this.personalWorkers, fragments: fragments ?? this.personalWorkerFragments(),
+    });
   }
 
   resolvedWorkersDrift(state, current) {
@@ -1131,8 +1193,7 @@ export class Setup {
   }
 
   // Render the union of tiers routable from Claude across all profiles.
-  desiredAgents({ warn = true, config = true } = {}) {
-    const bundle = this.workersBundle({ config });
+  desiredAgents({ warn = true, config = true, bundle = this.workersBundle({ config }) } = {}) {
     inspect(this.worker, this.home);
     if (bundle === null || !present(this.worker)) return {};
     const body = utf8(read(this.worker));
@@ -1171,8 +1232,7 @@ export class Setup {
     return agents;
   }
 
-  contextValues() {
-    const bundle = this.workersBundle();
+  contextValues(bundle = this.workersBundle()) {
     if (bundle === null) return null;
     const context = bundle.base.policy.context;
     const target = context.max_tokens;
@@ -1617,7 +1677,8 @@ export class Setup {
         throw invalid("invalid personal block ownership metadata");
       }
       if (!Array.isArray(need(state, "personal_files"))
-          || state.personal_files.some((name) => !["workers.yml", "AGENTS.md"].includes(name))) {
+          || state.personal_files.some((name) => typeof name !== "string" ||
+            (!["workers.yml", "AGENTS.md"].includes(name) && !/^workers\.d\/[^/]*\.yml$/.test(name)))) {
         throw invalid("invalid personal file metadata");
       }
       const imported = need(state, "claude_import");
@@ -1953,8 +2014,9 @@ export class Setup {
         trustItems.some((item) => item.key === entry.key && item.hash === entry.hash));
       desired = this.desiredAgents();
       this.checkAgents(state, Object.keys(desired));
-      const bundle = this.workersBundle();
-      const workersBytes = bundle ? Buffer.from(dumps(bundle, { indent: 2 }) + "\n") : null;
+      const fragments = present(this.models) ? this.personalWorkerFragments() : [];
+      const bundle = this.workersBundle({ fragments });
+      const workersBytes = bundle ? serializeWorkers(bundle) : null;
       const currentWorkers = present(this.workersPath) ? read(this.workersPath) : null;
       const workersDrift = this.resolvedWorkersDrift(state, currentWorkers);
       if (workersDrift && workersBytes === null) {
@@ -1974,6 +2036,7 @@ export class Setup {
         schema: 2, version: VERSION, release: RELEASE, template_hash: digest(template),
         personal_block: personalBlock !== null ? { hash: digest(personalBlock), text: personalBlock.toString("utf8") } : null,
         personal_files: [...(bundle && present(this.personalWorkers) ? ["workers.yml"] : []),
+          ...fragments.map((file) => `workers.d/${path.basename(file)}`),
           ...(personalBlock !== null ? ["AGENTS.md"] : [])],
         block_hash: digest(block), block_text: block.toString("utf8"), target: this.target,
         launcher_hash: maintainAlias ? digest(launcher) : null,
@@ -2107,12 +2170,30 @@ export class Setup {
   }
 
   status({ json = false } = {}) {
-    const [state, , private_] = this.preflight({ status: true });
+    const [state, , private_] = this.preflight({ status: true, config: false });
     if (!state) throw new Conflict(NOT_INSTALLED);
     const template = read(this.template);
+    const errors = [];
+    const currentWorkers = present(this.workersPath) ? read(this.workersPath) : null;
+    const workersDrift = this.resolvedWorkersDrift(state, currentWorkers);
+    const workersRecovery = present(this.models) ? "install will regenerate" : WORKERS_SOURCE_MISSING;
+    let workersStatus = workersDrift ? `${workersDrift} (${workersRecovery})` : state.workers_hash ? "applied" : "not installed";
+    let bundle;
+    try {
+      bundle = this.workersBundle();
+      if (!workersDrift && bundle && (!currentWorkers || !serializeWorkers(bundle).equals(currentWorkers))) {
+        workersStatus = "outdated (run awb install to regenerate)";
+      }
+    } catch (error) {
+      const message = `${error.message}; resolve the Worker configuration, then run awb install`;
+      workersStatus = `invalid (${message})`;
+      errors.push(new Conflict(message));
+    }
     let nativeStatus = {};
-    try { [, , nativeStatus] = this.nativePlans(state, this.contextValues(), { status: true }); }
-    catch (error) { nativeStatus = { error: error.message }; }
+    if (bundle !== undefined) {
+      try { [, , nativeStatus] = this.nativePlans(state, this.contextValues(bundle), { status: true }); }
+      catch (error) { nativeStatus = { error: error.message }; }
+    }
     let hookStatus = {};
     try { [, hookStatus] = this.hookPlans(state, new Map(), { status: true }); }
     catch (error) { hookStatus = { error: error.message }; }
@@ -2121,10 +2202,6 @@ export class Setup {
     let codexLists = { PreToolUse: [], Stop: [] };
     try { [codexOwned, codexHookStatus, codexLists] = this.codexHookPlans(state, new Map(), { status: true }); }
     catch (error) { codexHookStatus = { error: error.message }; }
-    const currentWorkers = present(this.workersPath) ? read(this.workersPath) : null;
-    const workersDrift = this.resolvedWorkersDrift(state, currentWorkers);
-    const workersRecovery = present(this.models) ? "install will regenerate" : WORKERS_SOURCE_MISSING;
-    const workersStatus = workersDrift ? `${workersDrift} (${workersRecovery})` : state.workers_hash ? "applied" : "not installed";
     const report = {
       installed_version: state.version, available_version: VERSION,
       installed_release: state.release ?? null, available_release: RELEASE,
@@ -2139,7 +2216,6 @@ export class Setup {
       launcher: this.launcher,
       agents: Object.fromEntries(Object.keys(state.agents).sort().map((name) => [name, this.agentPath(name)])),
     };
-    const errors = [];
     if (windows) {
       const drift = this.codexCopyDrift(state);
       report.codex_instructions = drift ?? "applied";
@@ -2152,8 +2228,10 @@ export class Setup {
       try { report.codex_trust = this.codexTrustStatus(this.codexTrustItems(codexOwned, codexLists)); }
       catch (error) { report.codex_trust_error = error.message; errors.push(new Conflict(`${error.message}; resolve Codex config.toml, then run awb status --json`)); }
     } else report.codex_trust_error = codexHookStatus.error;
-    try { this.checkAgents(state, Object.keys(this.desiredAgents())); }
-    catch (error) { report.agents_error = error.message; errors.push(error); }
+    if (bundle !== undefined) {
+      try { this.checkAgents(state, Object.keys(this.desiredAgents({ bundle }))); }
+      catch (error) { report.agents_error = error.message; errors.push(error); }
+    }
     if (state.template_hash !== digest(template) || state.version !== VERSION) {
       report.update_error = "instruction update is available; run awb install to apply distributed assets";
       errors.push(new Conflict(report.update_error));

@@ -1576,29 +1576,65 @@ function isStartupSkillRead(tool, args, cwd, host) {
   return roots.some((root) => resolvedTarget !== root && containsPath(root, resolvedTarget));
 }
 
+function resolveJobPath(file, cwd = process.cwd()) {
+  // POSIX follows links before processing `..`. Windows normalizes the path first.
+  let absolute = windows ? path.resolve(cwd, file) : file;
+  if (!path.isAbsolute(absolute)) absolute = `${cwd || "."}/${absolute}`;
+  if (!path.isAbsolute(absolute)) absolute = `${process.cwd()}/${absolute}`;
+  const separator = windows ? /[\\/]/ : "/";
+  let resolved = path.parse(absolute).root;
+  let remaining = absolute.slice(resolved.length).split(separator);
+  let hops = 0;
+  try {
+    while (remaining.length) {
+      const component = remaining.shift();
+      if (!component || component === ".") continue;
+      if (component === "..") {
+        resolved = path.dirname(resolved);
+        continue;
+      }
+      const candidate = path.join(resolved, component);
+      // lstat sees a link even when its target has yet to be created.
+      if (!fs.lstatSync(candidate, { throwIfNoEntry: false })?.isSymbolicLink()) {
+        resolved = candidate;
+        continue;
+      }
+      if (++hops > 40) return null;
+      let target = fs.readlinkSync(candidate);
+      if (windows) target = path.resolve(resolved, target);
+      const { root } = path.parse(target);
+      if (root) resolved = root;
+      remaining = [...target.slice(root.length).split(separator), ...remaining];
+    }
+    return resolved;
+  } catch {
+    return null;
+  }
+}
+
 function protectedJobPath(workers) {
   const home = os.homedir();
   const config = process.env.XDG_CONFIG_HOME;
   const installed = path.join(home, ".local/state/agent-workbench");
+  const personal = path.join(home, ".agents/skills/workbench-personal");
   const paths = [workers, path.join(installed, "workers.json"), path.join(installed, "one-shot-claims"),
     path.join(home, ".agents/skills/orchestrate-harnesses/workers.yml"),
-    path.join(home, ".agents/skills/workbench-personal/workers.yml"),
-    path.join(home, ".agents/skills/workbench-personal/automations.yml"),
+    path.join(personal, "workers.yml"), path.join(personal, "workers.d"),
+    path.join(personal, "automations.yml"), path.join(personal, "automations.d"),
     path.join(config && path.isAbsolute(config) ? config : path.join(home, ".config"), "agent-workbench/workers.yml"),
-  ].filter(Boolean).flatMap((file) => [path.resolve(file), resolvePath(file)]);
+  ].filter(Boolean).flatMap((file) => [path.resolve(file), resolveJobPath(file)]).filter(Boolean);
   return (file, cwd, includeAncestor = false) => {
     if (typeof file !== "string" || !file || file.includes("\0")) return false;
-    const target = registeredPath(file, cwd);
-    const pattern = /[*?\[{]/.test(target);
-    return paths.some((entry) => {
+    const expanded = expandHome(file);
+    return [path.resolve(cwd, expanded), resolveJobPath(expanded, cwd)].some((target) => target && paths.some((entry) => {
       if (containsPath(entry, target) || (includeAncestor && containsPath(target, entry))) return true;
-      if (!pattern) return false;
+      if (!/[*?\[{]/.test(target)) return false;
       // Check a literal glob against protected names without expanding directories.
       for (let candidate = entry; ; candidate = path.dirname(candidate)) {
         if (path.matchesGlob(candidate, target)) return true;
         if (!includeAncestor || candidate === path.dirname(candidate)) return false;
       }
-    });
+    }));
   };
 }
 
