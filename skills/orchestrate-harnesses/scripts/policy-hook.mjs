@@ -1838,7 +1838,7 @@ function isAllowedManagerOstromCommand(shellCommand, nativeWindowsShell) {
   return OSTROM_MANAGER_COMMANDS.has(normalized.slice(0, first === "status" || first === "digest" ? 1 : 2).join(" "));
 }
 
-function mutatingBash(command, allowMemoryRedirect = false) {
+function mutatingBash(command, allowMemoryRedirect = false, allowManagerOstromCommand = false) {
   let commands;
   try {
     if (hasOutputRedirect(shlex(command, true, true), allowMemoryRedirect)) return true;
@@ -1853,7 +1853,8 @@ function mutatingBash(command, allowMemoryRedirect = false) {
     const [executable, operation, ...args] = statement;
     const program = executableName(executable);
     if (["tee", "rm", "mv", "cp", "mkdir", "touch", "chmod"].includes(program) ||
-        ((program === "ostrom-goal" || program === "ostrom") && !isAllowedManagerOstromCommand(command, false)) ||
+        ((program === "ostrom-goal" || program === "ostrom") &&
+          !(allowManagerOstromCommand && isAllowedManagerOstromCommand(command, false))) ||
         (program === "sed" && words.some((word) => word === "-i" || word.startsWith("-i"))) ||
         (["npm", "pnpm", "yarn"].includes(program) && ["install", "publish"].includes(operation)) ||
         (program === "pip" && operation === "install") ||
@@ -2148,7 +2149,7 @@ async function main() {
     const shellWrite = shellTool && !cleanCodexReview && (nativeWindowsShell
       ? !localRead && !isReadOnlyWorkbenchCommand(shellCommand, nativeWindowsShell) &&
         !(/^[ \t]*gh[ \t]+(?:pr|issue|run)[ \t]/.test(shellCommand) && isOneShotGithubRead(shellCommand))
-      : mutatingBash(shellCommand));
+      : mutatingBash(shellCommand, false, managerGoalCommand));
     if ((isEdit || agyStateWrite || isPatch || shellWrite) &&
         await readOnlyWorker(workers, event, agy, agyManager, agyThread)) {
       emitPreToolUse("deny", "Read-only Workers cannot edit files or run shell commands that change files or state.", RULE.readOnlyWorker);
@@ -2300,7 +2301,7 @@ async function main() {
       }
     }
     if (enforceManager && !decision && isShell && shellWrite && !managerGoalCommand && !managerGithubRead &&
-        (host !== "claude" || nativeWindowsShell || mutatingBash(shellCommand, true))) {
+        (host !== "claude" || nativeWindowsShell || mutatingBash(shellCommand, true, managerGoalCommand))) {
       decision = "deny";
       rule = RULE.managerShellWrite;
       reason = managerGateReason(nativeWindowsShell ? "A shell command outside the Windows read allowlist" :
