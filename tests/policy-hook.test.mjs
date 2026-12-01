@@ -257,7 +257,6 @@ describe("policy hook", () => {
   const APPROVED = "Manager work approval: https://example.test/approval";
   const BROWSER_TASK = `Browser task: ${BOT} https://example.test/task`;
   const disableCodexMcpFeatures = "--disable apps --disable plugins --disable skill_mcp_dependency_install";
-  const ostromCodexReview = `codex exec -s read-only -m gpt-6-luna ${disableCodexMcpFeatures} 'Review these examples.\nostrom status\nostrom lane create'`;
   const readOnlyCodexCommands = [
     `codex exec -m gpt-6-luna -s read-only ${disableCodexMcpFeatures} -c mcp_servers.sample_one.enabled=false 'Review > and git push in the patch.'`,
     `cd . && timeout 60 /usr/local/bin/codex exec -C . --model=gpt-6.2-sol --sandbox=read-only ${disableCodexMcpFeatures} -c model_reasoning_effort=medium --config=mcp_servers.sample-two.enabled=false 'Review.'`,
@@ -401,42 +400,12 @@ describe("policy hook", () => {
   const readOnlyDenial = /Read-only Workers cannot edit files/;
   const shellReads = ["git status --short", "git show HEAD", "git log -1", "cat notes.md", "grep text notes.md", "gh pr view 1"];
   const shellWrites = ["touch notes.md", "git commit -m change", "echo change > notes.md",
-    "rm.exe notes.md", "mv.exe old.md new.md", "cp.exe old.md new.md", "npm.exe install", "gh.exe api repos/o/r",
-    "ostrom-goal set lane", "ostrom-goal.cmd set lane"];
-  const goalCommand = `ostrom-goal set lane --statement 'Release v0.2.60 with #257 (thermal debounce)' --plan '{"items":["a","b"]}'`;
+    "rm.exe notes.md", "mv.exe old.md new.md", "cp.exe old.md new.md", "npm.exe install", "gh.exe api repos/o/r"];
+  const goalCommand = `ostrom-goal set lane --statement 'Use ; && | $(literal) as text' --plan '{\n  "goal":"read"\n}'`;
   const compoundGoalCommands = ["ostrom-goal complete lane; pwd", "ostrom-goal complete lane && pwd",
     "ostrom-goal complete lane | cat", "pwd; ostrom-goal complete lane", "ostrom-goal complete lane >out",
     "ostrom-goal complete lane\npwd",
     'ostrom-goal set lane --statement "$(pwd)"', "ostrom-goal set lane --statement `pwd`"];
-  const allowedOstromCommands = ["ostrom status", "ostrom digest", "ostrom --json lane list", "ostrom lane show lane-1 --json",
-    `ostrom goal set lane --statement "Release v0.2.60 with #257 (thermal debounce)" --plan '{"items":["a","b"]}'`,
-    "ostrom goal get", "ostrom goal complete lane-1", "ostrom goal audit", "ostrom friction log --summary 'fixed gate'",
-    "ostrom friction list", "ostrom decision list", "ostrom decision show dec_1", "ostrom decision verify dec_1",
-    "ostrom budget list", "ostrom spend summary", "ostrom spend pricing-pilot", "ostrom adoption summary",
-    "ostrom policy list", "ostrom reminder list", goalCommand, "ostrom-goal complete lane", "ostrom-goal get"];
-  const deniedOstromCommands = ["ostrom lane create --slug test --name Test", "ostrom decision answer dec_1 --status approved",
-    "ostrom serve", "ostrom", "ostrom-goal delete test", "ostrom-goal --help",
-    "ostrom --db /tmp/x.db status", "ostrom --db=/tmp/x.db lane list", "ostrom status --socket /tmp/x.sock",
-    "ostrom lane list --socket=/tmp/x.sock", "ostrom-goal set test --db /tmp/x.db", "ostrom --dbx value status",
-    "ostrom status --DB /tmp/x.db", "ostrom lane list --SOCKET=/tmp/x.sock",
-    "ostrom status -- --db /tmp/x.db", "ostrom-goal get -- --SOCKET=/tmp/x.sock",
-    "ostrom-goal; rm sample", "ostrom status && rm sample", "ostrom lane list | cat", "ostrom status > /tmp/out",
-    "ostrom status <(pwd)", "ostrom status >(pwd)",
-    "ostrom status &", 'ostrom goal set test --statement "$(pwd)"', "ostrom goal set test --statement '`pwd`'",
-    "./ostrom status", "/usr/bin/ostrom status", "./ostrom-goal get", "/usr/bin/ostrom-goal get",
-    "ostrom 'lane list'", ...compoundGoalCommands];
-  const wrappedOstromCommands = ["FOO=1 ostrom status", "env ostrom status", "command ostrom status"];
-  const windowsOstromExpansions = [
-    'ostrom goal set lane --statement "$env:BRIEF"',
-    'ostrom goal set lane --statement "%BRIEF%"',
-  ];
-  const deniedWindowsOstromCommands = [
-    ...windowsOstromExpansions,
-    String.raw`& "C:\Program Files\Ostrom\ostrom.exe" status`,
-    String.raw`.\ostrom-goal.cmd get`,
-  ];
-
-  const allowedWindowsOstromCommands = ["ostrom.exe status", "ostrom.cmd --json lane list", "ostrom-goal.exe set lane"];
 
   test("Claude uses the active profile's native agent type for Worker edit and shell policy", () => {
     bundle = workerBundle(WORKERS, [NEUTRAL_OVERRIDE]);
@@ -480,27 +449,6 @@ describe("policy hook", () => {
         assert.match(browserCall(session, tool, { command }, worker).permissionDecisionReason, readOnlyDenial);
       }
     }
-  });
-
-  test("Claude applies the standalone Ostrom allowlist on plain Manager turns", () => {
-    for (const tool of ["Bash", "PowerShell"]) {
-      const call = (command, approved = false) => {
-        const session = `manager-ostrom-${tool}`;
-        browserPrompt(session, approved ? APPROVED : "Review the work.");
-        return browserCall(session, tool, { command });
-      };
-      for (const command of allowedOstromCommands) assert.equal(call(command), null, command);
-      const specificDenials = tool === "Bash" ? wrappedOstromCommands : deniedWindowsOstromCommands;
-      for (const command of [...deniedOstromCommands, ...specificDenials]) {
-        assert.match(call(command)?.permissionDecisionReason ?? "", /Manager work approval/, command);
-      }
-      if (tool === "PowerShell") {
-        for (const command of allowedWindowsOstromCommands) assert.equal(call(command), null, command);
-      }
-      assert.equal(call("ostrom lane create", true), null);
-    }
-    browserPrompt("manager-ostrom-review", "Review the work.");
-    assert.equal(browserCall("manager-ostrom-review", "Bash", { command: ostromCodexReview }, { cwd: directory }), null);
   });
 
   for (const [host, tool, input, rule, role] of [
@@ -2694,22 +2642,13 @@ describe("policy hook", () => {
 
     test("Antigravity Managers can record goals with standalone counted commands", () => {
       const run = (command) => ({ name: "run_command", args: { CommandLine: command } });
-      for (const [index, command] of allowedOstromCommands.entries()) {
-        assert.deepEqual(antigravity(run(command), env, { lastUserInput: `Ostrom allow ${index}` }), { decision: "allow" }, command);
+      for (const [index, command] of compoundGoalCommands.entries()) {
+        assert.equal(antigravity(run(command), env, { lastUserInput: `Goal check ${index}` }).decision, "deny", command);
       }
-      if (windows) for (const command of allowedWindowsOstromCommands) {
-        assert.deepEqual(antigravity(run(command), env, { lastUserInput: `Windows Ostrom allow ${command}` }), { decision: "allow" }, command);
-      }
-      const denied = [...deniedOstromCommands, ...wrappedOstromCommands, ...(windows ? windowsOstromExpansions : [])];
-      for (const [index, command] of denied.entries()) {
-        assert.match(antigravity(run(command), env, { lastUserInput: `Ostrom deny ${index}` }).reason, /Manager work approval/, command);
-      }
-      assert.deepEqual(antigravity(run("ostrom lane create"), env, { lastUserInput: approval }), { decision: "allow" });
-      assert.deepEqual(antigravity(run(ostromCodexReview), env, { lastUserInput: "Review these examples.", cwd: directory }), { decision: "allow" });
       const turn = { lastUserInput: "Record weekly goals." };
       for (let index = 0; index < 5; index++) assert.deepEqual(antigravity(run(goalCommand), env, turn), { decision: "allow" });
       assert.match(antigravity(run(goalCommand), env, turn).reason, /sixth counted work call/);
-      assert.deepEqual(antigravity(run(goalCommand), { ...env, T3CODE_THREAD_ID: child }), { decision: "allow" });
+      assert.match(antigravity(run(goalCommand), { ...env, T3CODE_THREAD_ID: child }).reason, readOnlyDenial);
     });
 
     test("ACP file tools and native state changes require Manager approval and are denied to read-only Workers", () => {
@@ -3595,32 +3534,52 @@ describe("policy hook", () => {
         assert.equal(bash("manager", command).permissionDecision, "deny", command);
       }
       const reason = bash("manager", "awb update").permissionDecisionReason;
-      assert.match(reason, /cat, grep, head, ls, pwd, tail, wc, ostrom status, digest, goal get\|set\|complete\|audit/);
-      assert.match(reason, /ostrom-goal set\|complete\|get/);
+      assert.match(reason, /cat, grep, head, ls, pwd, tail, wc, ostrom-goal/);
       assert.match(reason, /awb or agent-workbench with workers, status \[--json\], version, lanes \[--json\], ops thermal now, or escalate/);
       assert.match(reason, /gh pr view\/checks\/list, gh issue view\/list, gh run view\/list, or read-only gh api/);
       assert.match(reason, /without pipes or &&.*rg or git.*L1\/L2 Worker/);
     });
 
-    test("Codex Managers can run only exact standalone Ostrom commands", () => {
+    test("unapproved Codex Managers can run only the approved standalone Ostrom commands", () => {
       enrol("manager");
+      const allowed = [
+        "ostrom status", "ostrom --json digest", "ostrom status --json", "ostrom --json lane list",
+        "ostrom lane show lane-1 --json", "ostrom goal get", "ostrom goal set lane-1 --statement 'Release v0.2.60 with #257' --plan '{\"items\":[\"a\",\"b\"]}'",
+        "ostrom goal complete lane-1", "ostrom goal audit", "ostrom friction log --summary 'fixed gate'",
+        "ostrom friction list", "ostrom lane list", "ostrom decision list", "ostrom decision show decision-1",
+        "ostrom decision verify decision-1", "ostrom budget list", "ostrom spend summary",
+        "ostrom spend pricing-pilot", "ostrom adoption summary", "ostrom policy list", "ostrom reminder list",
+      ];
+      const denied = [
+        "ostrom lane create --slug test --name Test", "ostrom decision answer decision-1 --status approved",
+        "ostrom serve", "ostrom", "ostrom --db /tmp/ostrom.db status", "ostrom --DB=/tmp/ostrom.db lane list",
+        "ostrom status --socket /tmp/ostrom.sock", "ostrom lane list --SOCKET=/tmp/ostrom.sock",
+        "ostrom status -- --db /tmp/ostrom.db", "ostrom lane list -- --SOCKET=/tmp/ostrom.sock",
+        "ostrom status; pwd", "ostrom status && pwd", "ostrom status | cat", "ostrom status > /tmp/out",
+        "ostrom status <(pwd)", "ostrom status >(pwd)", "ostrom goal set lane --statement $(pwd)",
+        "ostrom goal set lane --statement `pwd`", "./ostrom status", "/usr/bin/ostrom status",
+        "env ostrom status", "command ostrom status", "bash -c 'ostrom status'", "ostrom lane create",
+      ];
       for (const name of windows ? ["Bash", "exec_command"] : ["Bash"]) {
+        const key = name === "exec_command" ? "cmd" : "command";
         const call = (command, approved = false) => {
           prompt("manager", approved ? APPROVED : "Inspect shell policy.");
-          return tool("manager", name, { command });
+          return tool("manager", name, { [key]: command, workdir: directory });
         };
-        for (const command of allowedOstromCommands) assert.equal(call(command), null, command);
-        if (windows && name === "exec_command") {
-          for (const command of allowedWindowsOstromCommands) assert.equal(call(command), null, command);
+        for (const command of allowed) assert.equal(call(command), null, command);
+        for (const command of denied) {
+          const decision = call(command);
+          assert.equal(decision?.permissionDecision, "deny", command);
+          assert.match(decision.permissionDecisionReason, /Manager work approval/, command);
         }
-        const specificDenials = name === "Bash" ? wrappedOstromCommands : deniedWindowsOstromCommands;
-        for (const command of [...deniedOstromCommands, ...specificDenials, "ostrom-extra status", "bash -c 'ostrom status'", "ostrom<input status"]) {
-          assert.equal(call(command)?.permissionDecision, "deny", command);
+        if (windows && name === "exec_command") {
+          for (const command of ["ostrom.exe status", "ostrom.cmd --json lane list"]) assert.equal(call(command), null, command);
+          for (const command of [String.raw`.\ostrom.exe status`, String.raw`& "C:\Program Files\Ostrom\ostrom.exe" status`]) {
+            assert.equal(call(command)?.permissionDecision, "deny", command);
+          }
         }
         assert.equal(call("ostrom lane create", true), null);
       }
-      prompt("manager");
-      assert.equal(tool("manager", "Bash", { command: ostromCodexReview, workdir: directory }), null);
     });
 
     test("enrolled Codex Managers can prepare escalations with standalone read-only commands", () => {

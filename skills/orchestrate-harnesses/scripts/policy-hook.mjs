@@ -1807,36 +1807,31 @@ const WINDOWS_STANDALONE = new RegExp(String.raw`^[ \t]*([a-z.-]+)(?:[ \t]+${WIN
 const WINDOWS_ESCALATION_READ = new RegExp(String.raw`^[ \t]*(?:awb|agent-workbench)(?:\.cmd|\.exe)?[ \t]+escalate(?:[ \t]+${WINDOWS_LITERAL_WORD})*[ \t]*(?![\s\S])`, "i");
 const WINDOWS_READS = new Set([...LOCAL_READS, "get-content", "get-childitem", "get-location"]);
 
-// Ostrom goal arguments need literal prose and JSON. Keep shell syntax and
-// expansions out of this Windows pattern without widening other allowlists.
+// Only the Codex Manager default-deny allowlist uses this matcher. Keep the
+// existing Claude, Antigravity, and Worker shell policies on their main paths.
 const WINDOWS_OSTROM_WORD = String.raw`(?:[A-Za-z0-9_./\\:~+=-]+|'[^'\r\n$\x60%&;|<>!‘’“”]*'|"[^"\r\n$\x60%&;|<>!‘’“”]*")`;
-const WINDOWS_OSTROM = new RegExp(String.raw`^[ \t]*(ostrom(?:-goal)?(?:\.cmd|\.exe)?)(?:[ \t]+${WINDOWS_OSTROM_WORD})*[ \t]*(?![\s\S])`, "i");
-const OSTROM_MANAGER_COMMANDS = new Set([
+const WINDOWS_OSTROM = new RegExp(String.raw`^[ \t]*(ostrom(?:\.cmd|\.exe)?)(?:[ \t]+${WINDOWS_OSTROM_WORD})*[ \t]*(?![\s\S])`, "i");
+const CODEX_OSTROM_COMMANDS = new Set([
   "status", "digest", "goal get", "goal set", "goal complete", "goal audit",
   "friction log", "friction list", "lane list", "lane show", "decision list",
   "decision show", "decision verify", "budget list", "spend summary",
   "spend pricing-pilot", "adoption summary", "policy list", "reminder list",
 ]);
 
-function isAllowedManagerOstromCommand(shellCommand, nativeWindowsShell) {
-  const standalone = nativeWindowsShell ? WINDOWS_OSTROM : STANDALONE_SHELL;
-  const match = standalone.exec(shellCommand);
+function isAllowedCodexOstromCommand(command, nativeWindowsShell) {
+  const match = (nativeWindowsShell ? WINDOWS_OSTROM : STANDALONE_SHELL).exec(command);
   const executable = match?.[1].toLowerCase().replace(/\.(?:cmd|exe)$/, "");
-  if (!executable || !["ostrom", "ostrom-goal"].includes(executable)) return false;
-  if (/\$\(|`|<\(|>\(/.test(shellCommand)) return false;
+  if (executable !== "ostrom") return false;
   let argv;
-  try { argv = shlex(shellCommand, true, false, false, nativeWindowsShell); }
+  try { argv = shlex(command, true, false, false, nativeWindowsShell); }
   catch { return false; }
   const args = argv.slice(1);
   if (args.some((arg) => /^--(?:db|socket)(?:=|$)/i.test(arg))) return false;
-  if (args[0] === "--json") args.shift();
-  const [first, second] = args;
-  // Keep the legacy command only until all Managers have migrated by 2026-12-10.
-  if (argv[0].toLowerCase().replace(/\.(?:cmd|exe)$/, "") === "ostrom-goal") return ["set", "complete", "get"].includes(first);
-  return OSTROM_MANAGER_COMMANDS.has(first === "status" || first === "digest" ? first : `${first} ${second}`);
+  const [first, second] = args.filter((arg) => arg !== "--json");
+  return CODEX_OSTROM_COMMANDS.has(first === "status" || first === "digest" ? first : `${first} ${second}`);
 }
 
-function mutatingBash(command, allowMemoryRedirect = false, manager = false) {
+function mutatingBash(command, allowMemoryRedirect = false) {
   let commands;
   try {
     if (hasOutputRedirect(shlex(command, true, true), allowMemoryRedirect)) return true;
@@ -1851,8 +1846,7 @@ function mutatingBash(command, allowMemoryRedirect = false, manager = false) {
     const [executable, operation, ...args] = statement;
     const program = executableName(executable);
     if (["tee", "rm", "mv", "cp", "mkdir", "touch", "chmod"].includes(program) ||
-        ["ostrom-goal", "ostrom-goal.cmd"].includes(program) ||
-        (manager && program === "ostrom") ||
+        program === "ostrom-goal" ||
         (program === "sed" && words.some((word) => word === "-i" || word.startsWith("-i"))) ||
         (["npm", "pnpm", "yarn"].includes(program) && ["install", "publish"].includes(operation)) ||
         (program === "pip" && operation === "install") ||
@@ -2078,8 +2072,6 @@ async function main() {
     // Never carry an approval or browser grant over to a different native Codex turn.
     const codexTurnMatches = () => !codexManager || Boolean(managerState.turn && managerState.turn === event.turn_id);
     const workApproved = () => managerState.approved && codexTurnMatches();
-    const enforceManager = mainLoop && !managerState.worker && !workApproved();
-    const plainManager = enforceManager && !workerContext;
     const powerShell = tool === "PowerShell" || tool === "powershell";
     const nativeWindowsShell = powerShell || (windows && codex && tool === "exec_command");
     const isShell = powerShell || (agy ? tool === "run_command" : tool === "Bash" || (codexManager && tool === "exec_command"));
@@ -2123,17 +2115,18 @@ async function main() {
       isCleanReadOnlyCodexExec(codexCall, workers, shellEvent);
     const standaloneProgram = nativeWindowsShell ? windowsProgram : isShell ? STANDALONE_SHELL.exec(shellCommand)?.[1] : undefined;
     const localRead = (nativeWindowsShell ? WINDOWS_READS : LOCAL_READS).has(standaloneProgram);
-    const managerGoalCommand = plainManager && isShell &&
-      isAllowedManagerOstromCommand(shellCommand, nativeWindowsShell || (agy && windows));
+    const managerGoalCommand = mainLoop && !workerContext && standaloneProgram === "ostrom-goal";
+    const codexManagerOstrom = codexManager && mainLoop && !workerContext && !managerState.worker && !workApproved() &&
+      isShell && isAllowedCodexOstromCommand(shellCommand, nativeWindowsShell);
     const managerGithubRead = mainLoop && !workerContext && isShell && isOneShotGithubRead(shellCommand);
-    if (codexManager && isShell && !managerState.worker && !workApproved() && !managerGoalCommand && !managerGithubRead &&
+    if (codexManager && isShell && !managerState.worker && !workApproved() && !managerGoalCommand && !codexManagerOstrom && !managerGithubRead &&
         !cleanCodexReview && !isReadOnlyWorkbenchCommand(shellCommand, nativeWindowsShell) && !localRead) {
       const [shellReason, shellRule] = classifyBash(shellCommand, shellEvent, false, nativeWindowsShell);
       if (shellReason) emitPreToolUse("deny", shellReason, shellRule);
       else emitPreToolUse("deny", "Enrolled Codex Managers need `Manager work approval: <link>` at the start " +
-        "of the turn for other shell work. Allowed standalone commands are cat, grep, head, ls, pwd, tail, wc, " +
+        "of the turn for other shell work. Allowed standalone commands are cat, grep, head, ls, pwd, tail, wc, ostrom-goal, " +
         "ostrom status, digest, goal get|set|complete|audit, friction log|list, lane list|show, decision list|show|verify, " +
-        "budget list, spend summary|pricing-pilot, adoption summary, policy list, reminder list, ostrom-goal set|complete|get, " +
+        "budget list, spend summary|pricing-pilot, adoption summary, policy list, and reminder list, " +
         "awb or agent-workbench with workers, status [--json], version, lanes [--json], ops thermal now, or escalate, " +
         "and gh pr view/checks/list, gh issue view/list, gh run view/list, or read-only gh api. " +
         "A verified standalone codex exec -s read-only invocation can dispatch a Worker. " +
@@ -2152,7 +2145,7 @@ async function main() {
     const shellWrite = shellTool && !cleanCodexReview && (nativeWindowsShell
       ? !localRead && !isReadOnlyWorkbenchCommand(shellCommand, nativeWindowsShell) &&
         !(/^[ \t]*gh[ \t]+(?:pr|issue|run)[ \t]/.test(shellCommand) && isOneShotGithubRead(shellCommand))
-      : mutatingBash(shellCommand, false, plainManager));
+      : mutatingBash(shellCommand));
     if ((isEdit || agyStateWrite || isPatch || shellWrite) &&
         await readOnlyWorker(workers, event, agy, agyManager, agyThread)) {
       emitPreToolUse("deny", "Read-only Workers cannot edit files or run shell commands that change files or state.", RULE.readOnlyWorker);
@@ -2288,6 +2281,7 @@ async function main() {
         ? input.profileId : managerState.botProfile;
       auditBrowserCall(stateFile, event, input, profile, previewTool.replace(/^preview_/, ""), decision, browserWorker());
     }
+    const enforceManager = mainLoop && !managerState.worker && !workApproved();
     if (enforceManager && !decision && codexManager && isPatch &&
         !isMemoryPatch(isDict(args) ? args.command : undefined, typeof event.cwd === "string" ? event.cwd : process.cwd())) {
       [decision, reason, rule] = ["deny", managerGateReason("apply_patch to a file", stateFile), RULE.managerEdit];
@@ -2302,8 +2296,8 @@ async function main() {
         reason = managerGateReason(agyStateWrite ? tool : `${tool} to ${filePath || "a file"}`, stateFile);
       }
     }
-    if (enforceManager && !decision && isShell && shellWrite && !managerGoalCommand && !managerGithubRead &&
-        (host !== "claude" || nativeWindowsShell || mutatingBash(shellCommand, true, plainManager))) {
+    if (enforceManager && !decision && isShell && shellWrite && !managerGoalCommand && !codexManagerOstrom && !managerGithubRead &&
+        (host !== "claude" || nativeWindowsShell || mutatingBash(shellCommand, true))) {
       decision = "deny";
       rule = RULE.managerShellWrite;
       reason = managerGateReason(nativeWindowsShell ? "A shell command outside the Windows read allowlist" :
