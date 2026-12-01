@@ -407,6 +407,27 @@ describe("policy hook", () => {
     "ostrom-goal complete lane | cat", "pwd; ostrom-goal complete lane", "ostrom-goal complete lane >out",
     "ostrom-goal complete lane\npwd",
     'ostrom-goal set lane --statement "$(pwd)"', "ostrom-goal set lane --statement `pwd`"];
+  const allowedOstromCommands = ["ostrom status", "ostrom digest", "ostrom --json lane list", "ostrom lane show lane-1 --json",
+    `ostrom goal set lane --statement "Weekly goal (with detail)" --plan '{"items":["a","b"]}'`,
+    "ostrom goal get", "ostrom goal complete lane-1", "ostrom goal audit", "ostrom friction log --summary 'fixed gate'",
+    "ostrom friction list", "ostrom decision list", "ostrom decision show dec_1", "ostrom decision verify dec_1",
+    "ostrom budget list", "ostrom spend summary", "ostrom spend pricing-pilot", "ostrom adoption summary",
+    "ostrom policy list", "ostrom reminder list", goalCommand, "ostrom-goal complete lane", "ostrom-goal get"];
+  const deniedOstromCommands = ["ostrom lane create --slug test --name Test", "ostrom decision answer dec_1 --status approved",
+    "ostrom serve", "ostrom", "ostrom-goal delete test", "ostrom-goal --help",
+    "ostrom --db /tmp/x.db status", "ostrom --db=/tmp/x.db lane list", "ostrom status --socket /tmp/x.sock",
+    "ostrom lane list --socket=/tmp/x.sock", "ostrom-goal set test --db /tmp/x.db", "ostrom --dbx value status",
+    "ostrom status; pwd", "ostrom status && pwd", "ostrom lane list | cat", "ostrom status >out", "ostrom<input status",
+    "ostrom status &", 'ostrom goal set test --statement "$(pwd)"', "ostrom goal set test --statement '`pwd`'",
+    "./ostrom status", "/usr/bin/ostrom status", "./ostrom-goal get", "/usr/bin/ostrom-goal get",
+    "ostrom 'lane list'", ...compoundGoalCommands];
+  const wrappedOstromCommands = ["FOO=1 ostrom status", "env ostrom status", "command ostrom status", "bash -c 'ostrom status'"];
+  const deniedWindowsOstromCommands = [
+    'ostrom goal set lane --statement "$env:BRIEF"',
+    'ostrom goal set lane --statement "%BRIEF%"',
+    String.raw`& "C:\Program Files\Ostrom\ostrom.exe" status`,
+    String.raw`.\ostrom-goal.cmd get`,
+  ];
 
   test("Claude uses the active profile's native agent type for Worker edit and shell policy", () => {
     bundle = workerBundle(WORKERS, [NEUTRAL_OVERRIDE]);
@@ -453,26 +474,18 @@ describe("policy hook", () => {
   });
 
   test("Claude Managers can run only the standalone Ostrom allowlist", () => {
-    const session = "manager-ostrom-allowlist";
-    const call = (command) => browserCall(session, "Bash", { command });
-    browserPrompt(session, "Review the work.");
-    const allowed = ["ostrom status", "ostrom digest", "ostrom --json lane list", "ostrom lane show lane-1 --json",
-      `ostrom goal set lane --statement "Release v0.2.60 with #257 (thermal debounce)" --plan '{"items":["a","b"]}'`,
-      "ostrom goal get", "ostrom goal complete lane-1", "ostrom goal audit", "ostrom friction log --summary 'fixed gate'",
-      "ostrom friction list", "ostrom decision verify dec_1", "ostrom decision show dec_1", "ostrom budget list",
-      "ostrom spend summary", "ostrom spend pricing-pilot", "ostrom adoption summary", "ostrom policy list",
-      "ostrom reminder list", "ostrom-goal set lane --statement 'Goal text (with detail)'",
-      "ostrom-goal complete lane", "ostrom-goal get"];
-    for (const command of allowed) assert.equal(call(command), null, command);
-    const denied = ["ostrom lane create --slug test --name Test", "ostrom decision answer dec_1 --status approved",
-      "ostrom serve", "ostrom", "ostrom-goal delete test", "ostrom-goal --help", "ostrom-extra status",
-      "ostrom --db /tmp/x.db status", "ostrom --db=/tmp/x.db lane list", "ostrom status --socket /tmp/x.sock",
-      "ostrom lane list --socket=/tmp/x.sock", "ostrom-goal set test --db /tmp/x.db", "ostrom-goal; rm -rf /tmp/x",
-      "ostrom status; rm -rf /tmp/x", "ostrom status && rm -rf /tmp/x", "ostrom lane list | cat",
-      "ostrom status > /tmp/out", 'ostrom goal set test --statement "$(id)"', "ostrom goal set test --statement '`id`'",
-      'ostrom-goal set test --statement "$(id)"', "ostrom-goal set test --statement '`id`'", "FOO=1 ostrom status",
-      "env ostrom status", "command ostrom status", "./ostrom status", "/usr/bin/ostrom status", "ostrom --dbx value status"];
-    for (const command of denied) assert.equal(call(command)?.permissionDecision, "deny", command);
+    for (const tool of ["Bash", "PowerShell"]) {
+      const call = (command, approved = false) => {
+        const session = `manager-ostrom-${tool}`;
+        browserPrompt(session, approved ? APPROVED : "Review the work.");
+        return browserCall(session, tool, { command });
+      };
+      for (const command of allowedOstromCommands) assert.equal(call(command), null, command);
+      const specificDenials = tool === "Bash" ? wrappedOstromCommands : deniedWindowsOstromCommands;
+      for (const command of [...deniedOstromCommands, ...specificDenials]) {
+        for (const approved of [false, true]) assert.equal(call(command, approved)?.permissionDecision, "deny", command);
+      }
+    }
   });
 
   for (const [host, tool, input, rule, role] of [
@@ -2666,25 +2679,13 @@ describe("policy hook", () => {
 
     test("Antigravity Managers can record goals with standalone counted commands", () => {
       const run = (command) => ({ name: "run_command", args: { CommandLine: command } });
-      for (const [index, command] of compoundGoalCommands.entries()) {
-        assert.equal(antigravity(run(command), env, { lastUserInput: `Goal check ${index}` }).decision, "deny", command);
-      }
-      const allowed = ["ostrom status", "ostrom digest", "ostrom --json lane list", "ostrom goal set lane --statement 'Goal (detail)'",
-        "ostrom friction log --summary 'fixed gate'", "ostrom decision verify dec_1", "ostrom spend pricing-pilot",
-        "ostrom adoption summary", "ostrom policy list", "ostrom reminder list", "ostrom budget list",
-        "ostrom-goal set lane", "ostrom-goal complete lane", "ostrom-goal get"];
-      for (const [index, command] of allowed.entries()) {
+      for (const [index, command] of allowedOstromCommands.entries()) {
         assert.deepEqual(antigravity(run(command), env, { lastUserInput: `Ostrom allow ${index}` }), { decision: "allow" }, command);
       }
-      const denied = ["ostrom lane create --slug test --name Test", "ostrom decision answer dec_1 --status approved", "ostrom serve",
-        "ostrom", "ostrom-goal delete test", "ostrom-goal --help", "ostrom-extra status", "ostrom --db /tmp/x.db status",
-        "ostrom --db=/tmp/x.db lane list", "ostrom status --socket /tmp/x.sock", "ostrom lane list --socket=/tmp/x.sock",
-        "ostrom-goal set test --db /tmp/x.db", "ostrom-goal; rm -rf /tmp/x", "ostrom status; rm -rf /tmp/x",
-        "ostrom status && rm -rf /tmp/x", "ostrom lane list | cat", "ostrom status > /tmp/out",
-        'ostrom goal set test --statement "$(id)"', "ostrom goal set test --statement '`id`'"];
-      for (const [index, command] of denied.entries()) {
+      for (const [index, command] of [...deniedOstromCommands, ...wrappedOstromCommands].entries()) {
         assert.equal(antigravity(run(command), env, { lastUserInput: `Ostrom deny ${index}` }).decision, "deny", command);
       }
+      assert.match(antigravity(run("ostrom serve"), env, { lastUserInput: approval }).reason, /standalone Ostrom/);
       const turn = { lastUserInput: "Record weekly goals." };
       for (let index = 0; index < 5; index++) assert.deepEqual(antigravity(run(goalCommand), env, turn), { decision: "allow" });
       assert.match(antigravity(run(goalCommand), env, turn).reason, /sixth counted work call/);
@@ -3544,7 +3545,7 @@ describe("policy hook", () => {
         for (const command of [nestedPatch, "git status", "rg text notes.md", "rg --pre=touch text notes.md", "git diff --out=out.txt",
           "sed -n 1p notes.md", "printenv", "cat notes.md; touch task.txt", 'cat "$(touch task.txt)"']) {
           const decision = call("manager", command);
-          assert.equal(decision.permissionDecision, "deny");
+          assert.equal(decision?.permissionDecision, "deny", command);
           assert.match(decision.permissionDecisionReason, reason);
           assert.equal(call("outside", command), null);
           assert.equal(call("manager", command, { agent_id: "child" }), null);
@@ -3581,26 +3582,19 @@ describe("policy hook", () => {
       assert.match(reason, /without pipes or &&.*rg or git.*L1\/L2 Worker/);
     });
 
-    test("unapproved Codex Managers can run only exact standalone Ostrom commands", () => {
+    test("Codex Managers can run only exact standalone Ostrom commands", () => {
       enrol("manager");
-      const allowed = ["ostrom status", "ostrom digest", "ostrom --json lane list", "ostrom goal set lane --statement 'Goal (detail)'",
-        "ostrom friction log --summary 'fixed gate'", "ostrom decision verify dec_1", "ostrom spend pricing-pilot",
-        "ostrom adoption summary", "ostrom policy list", "ostrom reminder list", "ostrom budget list",
-        "ostrom-goal set lane", "ostrom-goal complete lane", "ostrom-goal get"];
-      for (const [index, command] of allowed.entries()) {
-        prompt("manager", `Record progress ${index}.`);
-        assert.equal(bash("manager", command), null, command);
-      }
-      const denied = ["ostrom lane create --slug test --name Test", "ostrom decision answer dec_1 --status approved",
-        "ostrom serve", "ostrom", "ostrom-goal delete test", "ostrom-goal --help", "ostrom-extra status",
-        "ostrom --db /tmp/x.db status", "ostrom --db=/tmp/x.db lane list", "ostrom status --socket /tmp/x.sock",
-        "ostrom lane list --socket=/tmp/x.sock", "ostrom-goal set test --db /tmp/x.db", "ostrom-goal; rm -rf /tmp/x",
-        "ostrom status; rm -rf /tmp/x", "ostrom status && rm -rf /tmp/x", "ostrom lane list | cat", "ostrom status > /tmp/out",
-        'ostrom goal set test --statement "$(id)"', "ostrom goal set test --statement '`id`'", "FOO=1 ostrom status",
-        "env ostrom status", "command ostrom status", "./ostrom status"];
-      for (const command of denied) {
-        prompt("manager", "Inspect shell policy.");
-        assert.equal(bash("manager", command)?.permissionDecision, "deny", command);
+      for (const name of windows ? ["Bash", "exec_command"] : ["Bash"]) {
+        const call = (command, approved = false) => {
+          prompt("manager", approved ? APPROVED : "Inspect shell policy.");
+          return tool("manager", name, { command });
+        };
+        for (const command of allowedOstromCommands) assert.equal(call(command), null, command);
+        const specificDenials = name === "Bash" ? wrappedOstromCommands : deniedWindowsOstromCommands;
+        for (const command of [...deniedOstromCommands, ...specificDenials, "ostrom-extra status"]) {
+          assert.equal(call(command)?.permissionDecision, "deny", command);
+        }
+        assert.match(call("./ostrom-goal get", true)?.permissionDecisionReason, /standalone Ostrom/);
       }
     });
 
@@ -3635,7 +3629,7 @@ describe("policy hook", () => {
           assert.equal(decision?.permissionDecision, "deny", send);
           assert.match(decision.permissionDecisionReason, /Manager work approval/, send);
         }
-        assert.match(call('awb escalate --summary "$env:BRIEF" --json').permissionDecisionReason, /Manager work approval/);
+        assert.match(call('awb escalate --summary "$env:BRIEF" --json')?.permissionDecisionReason ?? "", /Manager work approval/);
       }
     });
 

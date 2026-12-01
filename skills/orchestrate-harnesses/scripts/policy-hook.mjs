@@ -499,9 +499,9 @@ function pollsGithub(command, nativeWindows) {
   return null;
 }
 
-function shellCommands(command, nativeWindows = false) {
+function shellCommands(command, nativeWindows = false, redirects = false) {
   if (typeof command !== "string") throw new TypeError("command must be a string");
-  const tokens = shlex(command, true, false, true, nativeWindows).flatMap((word) => word.operator
+  const tokens = shlex(command, true, redirects, true, nativeWindows).flatMap((word) => word.operator
     ? word.token.match(/&&|\|\||./gs).map((token) => ({ token, operator: true }))
     : [word]);
   const controlWords = new Set(["if", "then", "elif", "else", "fi", "while", "until", "do", "done", "!"]);
@@ -1802,11 +1802,15 @@ const LOCAL_READS = new Set(["cat", "grep", "head", "ls", "pwd", "tail", "wc"]);
 
 // Use a small literal subset for native Windows shells. A Bash parse cannot
 // establish that PowerShell expressions or cmd.exe expansions are read-only.
-const WINDOWS_LITERAL_WORD = String.raw`(?:[A-Za-z0-9_./\\:~+=-]+|'[^'\r\n]*'|"[^"\r\n]*")`;
+const WINDOWS_LITERAL_WORD = String.raw`(?:[A-Za-z0-9_./\\:~+=-]+|'[A-Za-z0-9 _./\\:~+=,?-]*'|"[A-Za-z0-9 _./\\:~+=,?-]*")`;
 const WINDOWS_STANDALONE = new RegExp(String.raw`^[ \t]*([a-z.-]+)(?:[ \t]+${WINDOWS_LITERAL_WORD})*[ \t]*(?![\s\S])`, "i");
 const WINDOWS_ESCALATION_READ = new RegExp(String.raw`^[ \t]*(?:awb|agent-workbench)(?:\.cmd|\.exe)?[ \t]+escalate(?:[ \t]+${WINDOWS_LITERAL_WORD})*[ \t]*(?![\s\S])`, "i");
 const WINDOWS_READS = new Set([...LOCAL_READS, "get-content", "get-childitem", "get-location"]);
 
+// Ostrom goal arguments need literal prose and JSON. Keep shell syntax and
+// expansions out of this Windows pattern without widening other allowlists.
+const WINDOWS_OSTROM_WORD = String.raw`(?:[A-Za-z0-9_./\\:~+=-]+|'[^'\r\n$\x60%&;|<>!‘’“”]*'|"[^"\r\n$\x60%&;|<>!‘’“”]*")`;
+const WINDOWS_OSTROM = new RegExp(String.raw`^[ \t]*(ostrom(?:-goal)?)(?:[ \t]+${WINDOWS_OSTROM_WORD})*[ \t]*(?![\s\S])`, "i");
 const OSTROM_MANAGER_COMMANDS = new Set([
   "status", "digest", "goal get", "goal set", "goal complete", "goal audit",
   "friction log", "friction list", "lane list", "lane show", "decision list",
@@ -1815,30 +1819,41 @@ const OSTROM_MANAGER_COMMANDS = new Set([
 ]);
 
 function isAllowedManagerOstromCommand(shellCommand, nativeWindowsShell) {
-  if (typeof shellCommand !== "string" || /\$\(|`|<\(|>\(/.test(shellCommand)) return false;
-  const standalone = nativeWindowsShell ? WINDOWS_STANDALONE : STANDALONE_SHELL;
+  if (/\$\(|`|<\(|>\(/.test(shellCommand)) return false;
+  const standalone = nativeWindowsShell ? WINDOWS_OSTROM : STANDALONE_SHELL;
   const match = standalone.exec(shellCommand);
   if (!match || !["ostrom", "ostrom-goal"].includes(match[1].toLowerCase())) return false;
-  // Keep the legacy command only until all Managers have migrated by 2026-12-10.
-  if (match[1].toLowerCase() === "ostrom-goal" && nativeWindowsShell) {
-    if (/[;&|<>\n\r$`]/.test(shellCommand)) return false;
-  }
   let argv;
-  try { argv = shlex(shellCommand, false, false, false, nativeWindowsShell); }
+  try { argv = shlex(shellCommand, true, false, false, nativeWindowsShell); }
   catch { return false; }
-  if (argv[0]?.toLowerCase() !== match[1].toLowerCase()) return false;
   const args = argv.slice(1);
-  if (args.some((arg) => arg === "--db" || arg === "--socket" || arg.startsWith("--db=") || arg.startsWith("--socket="))) return false;
-  if (nativeWindowsShell && /[;&|<>\n\r]/.test(shellCommand)) return false;
+  if (args.some((arg) => /^--(?:db|socket)(?:=|$)/.test(arg))) return false;
   if (args[0] === "--json") args.shift();
-  if (args[0]?.startsWith("-") && args[0] !== "--json") return false;
-  const normalized = args.filter((arg) => arg !== "--json");
-  const first = normalized[0];
+  const [first, second] = args;
+  // Keep the legacy command only until all Managers have migrated by 2026-12-10.
   if (argv[0].toLowerCase() === "ostrom-goal") return ["set", "complete", "get"].includes(first);
-  return OSTROM_MANAGER_COMMANDS.has(normalized.slice(0, first === "status" || first === "digest" ? 1 : 2).join(" "));
+  return OSTROM_MANAGER_COMMANDS.has(first === "status" || first === "digest" ? first : `${first} ${second}`);
 }
 
-function mutatingBash(command, allowMemoryRedirect = false, allowManagerOstromCommand = false) {
+function isOstromExecutable(word) {
+  return /^(?:ostrom|ostrom-goal)(?:\.cmd|\.bat|\.ps1)?$/.test(executableName(word));
+}
+
+function hasOstromInvocation(command, nativeWindows) {
+  try {
+    return shellCommands(command, nativeWindows, true).some((words) => {
+      const statement = commandWords(afterCdPrefix(words));
+      if (isOstromExecutable(nativeWindows && statement[0] === "." ? statement[1] : statement[0])) return true;
+      const body = literalShellBody(statement);
+      return Boolean(body && hasOstromInvocation(body, false));
+    });
+  } catch {
+    // The Bash write check handles malformed commands for unapproved Managers.
+    return false;
+  }
+}
+
+function mutatingBash(command, allowMemoryRedirect = false) {
   let commands;
   try {
     if (hasOutputRedirect(shlex(command, true, true), allowMemoryRedirect)) return true;
@@ -1853,8 +1868,6 @@ function mutatingBash(command, allowMemoryRedirect = false, allowManagerOstromCo
     const [executable, operation, ...args] = statement;
     const program = executableName(executable);
     if (["tee", "rm", "mv", "cp", "mkdir", "touch", "chmod"].includes(program) ||
-        ((program === "ostrom-goal" || program === "ostrom") &&
-          !(allowManagerOstromCommand && isAllowedManagerOstromCommand(command, false))) ||
         (program === "sed" && words.some((word) => word === "-i" || word.startsWith("-i"))) ||
         (["npm", "pnpm", "yarn"].includes(program) && ["install", "publish"].includes(operation)) ||
         (program === "pip" && operation === "install") ||
@@ -2146,10 +2159,11 @@ async function main() {
     const agyManagementWrite = agyManagementTool && !agyManagementRead;
     const agyStateWrite = agyManagementWrite;
     const isPatch = codex && tool === "apply_patch";
-    const shellWrite = shellTool && !cleanCodexReview && (nativeWindowsShell
+    const unallowedOstrom = shellTool && !managerGoalCommand && hasOstromInvocation(shellCommand, nativeWindowsShell);
+    const shellWrite = shellTool && !cleanCodexReview && (unallowedOstrom || (nativeWindowsShell
       ? !localRead && !isReadOnlyWorkbenchCommand(shellCommand, nativeWindowsShell) &&
         !(/^[ \t]*gh[ \t]+(?:pr|issue|run)[ \t]/.test(shellCommand) && isOneShotGithubRead(shellCommand))
-      : mutatingBash(shellCommand, false, managerGoalCommand));
+      : mutatingBash(shellCommand)));
     if ((isEdit || agyStateWrite || isPatch || shellWrite) &&
         await readOnlyWorker(workers, event, agy, agyManager, agyThread)) {
       emitPreToolUse("deny", "Read-only Workers cannot edit files or run shell commands that change files or state.", RULE.readOnlyWorker);
@@ -2300,8 +2314,14 @@ async function main() {
         reason = managerGateReason(agyStateWrite ? tool : `${tool} to ${filePath || "a file"}`, stateFile);
       }
     }
+    if (!decision && mainLoop && !workerContext && unallowedOstrom) {
+      decision = "deny";
+      rule = RULE.managerShellWrite;
+      reason = workApproved() ? "Managers can only run allowlisted standalone Ostrom commands." :
+        managerGateReason("An Ostrom command outside the standalone allowlist", stateFile);
+    }
     if (enforceManager && !decision && isShell && shellWrite && !managerGoalCommand && !managerGithubRead &&
-        (host !== "claude" || nativeWindowsShell || mutatingBash(shellCommand, true, managerGoalCommand))) {
+        (host !== "claude" || nativeWindowsShell || mutatingBash(shellCommand, true))) {
       decision = "deny";
       rule = RULE.managerShellWrite;
       reason = managerGateReason(nativeWindowsShell ? "A shell command outside the Windows read allowlist" :
