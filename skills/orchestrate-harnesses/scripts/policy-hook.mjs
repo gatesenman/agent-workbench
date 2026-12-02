@@ -1889,7 +1889,7 @@ function mutatingBash(command, allowMemoryRedirect = false) {
         (program === "sed" && words.some((word) => word === "-i" || word.startsWith("-i"))) ||
         (["npm", "pnpm", "yarn"].includes(program) && ["install", "publish"].includes(operation)) ||
         (program === "pip" && operation === "install") ||
-        (program === "gh" && ((operation === "api" && !readOnlyGithubApi(args)) ||
+        (program === "gh" && ((operation === "api" && !readOnlyGithubApi(args) && !isOneShotGithubRead(command)) ||
           (operation === "run" && args[0] === "download"))) ||
         (["awb", "agent-workbench"].includes(program) && hasEscalationSend(statement.slice(1))) ||
         (program === "ssh" && words.length > 2)) return true;
