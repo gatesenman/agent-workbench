@@ -441,10 +441,11 @@ describe("policy hook", () => {
     for (const [index, tool] of ["PowerShell", "powershell"].entries()) {
       const session = "native-shell-" + index;
       assert.equal(browserCall(session, tool, { command: "Get-Location" }), null);
-      const read = 'Get-Content "C:\\example path\\notes.md"';
-      assert.equal(browserCall(session, tool, { command: read }, worker), null);
+      for (const command of ['Get-Content "C:\\example path\\notes.md"', 'awb workers --cwd "C:\\example path"']) {
+        assert.equal(browserCall(session, tool, { command }, worker), null, command);
+      }
       for (const command of ["Set-Content notes.md value", "Get-Location | Out-File notes.md",
-        "Get-Content $(New-Item notes.md)", "unknown-command"]) {
+        "Get-Content $(New-Item notes.md)", "unknown-command", "awb workers --cwd . extra"]) {
         assert.match(browserCall(session, tool, { command }).permissionDecisionReason, /Manager work approval/);
         assert.match(browserCall(session, tool, { command }, worker).permissionDecisionReason, readOnlyDenial);
       }
@@ -3618,20 +3619,31 @@ describe("policy hook", () => {
         prompt("manager");
         assert.equal(bash("manager", command), null, command);
       }
-      if (windows) {
+      const cwdDenials = [
+        "awb workers --cwd .; pwd", "awb workers --cwd . --json", "awb workers --cwd . extra",
+        "awb workers --cwd", "awb workers --cwd=", "awb workers --cwd ''", 'awb workers --cwd=""',
+        "awb workers --cwd $(pwd)",
+      ];
+      const windowsShells = [["PowerShell", "command"]];
+      if (windows) windowsShells.push(["exec_command", "cmd"]);
+      for (const [name, commandKey] of windowsShells) {
+        const call = (command) => tool("manager", name, { [commandKey]: command, workdir: directory });
         for (const command of [
           'agent-workbench workers --cwd "C:\\Users\\Example User\\repo"',
           "awb workers --cwd='C:\\Users\\Example User\\repo'",
+          "awb workers --cwd C:\\repo",
         ]) {
           prompt("manager");
-          assert.equal(tool("manager", "PowerShell", { command, workdir: directory }), null, command);
+          assert.equal(call(command), null, name + ": " + command);
+        }
+        for (const command of cwdDenials) {
+          prompt("manager");
+          assert.equal(call(command)?.permissionDecision, "deny", name + ": " + command);
         }
       }
       for (const command of ["awb update", "awb ops thermal gate -- pwd", "awb ops run-once unregistered-job",
         "awb workers | head", "awb workers && pwd", "awb workers; pwd", "awb version\npwd", "awb version\n",
-        "awb workers --cwd .; pwd", "awb workers --cwd . --json", "awb workers --cwd . extra",
-        "awb workers --cwd", "awb workers --cwd=", "awb workers --cwd ''", 'awb workers --cwd=""',
-        "awb workers --cwd $(pwd)",
+        ...cwdDenials,
         "awb workers --help", "awb status -h", "awb workers --json", "awb --home elsewhere lanes",
         "awb --skills-cmd other status", "awb ops thermal now > out.txt", "FOO=bar awb workers", "./awb workers"]) {
         assert.equal(bash("manager", command).permissionDecision, "deny", command);
