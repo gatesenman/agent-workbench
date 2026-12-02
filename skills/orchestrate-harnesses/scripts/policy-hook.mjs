@@ -1805,7 +1805,10 @@ function hasEscalationSend(args) {
 
 function isReadOnlyWorkbenchCommand(command, nativeWindows) {
   if (/^[ \t]*(?:agent-workbench|awb)[ \t]+(?:workers|version|(?:status|lanes)(?:[ \t]+--json)?|ops[ \t]+thermal[ \t]+now)[ \t]*(?![\s\S])/.test(command)) return true;
-  if (/^[ \t]*(?:agent-workbench|awb)[ \t]+workers[ \t]+--cwd(?:=|[ \t]+)(?:[A-Za-z0-9_./~-]+|'[A-Za-z0-9 _./~-]+'|"[A-Za-z0-9 _./~-]*")[ \t]*(?![\s\S])/.test(command)) return true;
+  const cwdLiteral = nativeWindows
+    ? String.raw`(?:[A-Za-z0-9_./\\:~+-]+|'[A-Za-z0-9 _./\\:~+,?-]+'|"[A-Za-z0-9 _./\\:~+,?-]+")`
+    : String.raw`(?:[A-Za-z0-9_./~-]+|'[A-Za-z0-9 _./~-]+'|"[A-Za-z0-9 _./~-]+")`;
+  if (new RegExp(String.raw`^[ \t]*(?:agent-workbench|awb)[ \t]+workers[ \t]+--cwd(?:=|[ \t]+)${cwdLiteral}[ \t]*(?![\s\S])`, nativeWindows ? "i" : "").test(command)) return true;
   const escalation = nativeWindows ? WINDOWS_ESCALATION_READ : ESCALATION_READ;
   return escalation.test(command) && !hasEscalationSend(shlex(command, true, false, false, nativeWindows).slice(1));
 }

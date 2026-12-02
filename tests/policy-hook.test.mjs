@@ -421,12 +421,6 @@ describe("policy hook", () => {
       assert.equal(call("Bash", { command }, "standard"), null, command);
     }
     for (const command of shellReads) assert.equal(call("Bash", { command }, "fast"), null, command);
-    for (const command of ["agent-workbench workers --cwd .", "awb workers --cwd=./repo", "awb workers --cwd '/tmp/my repo'"]) {
-      assert.equal(call("Bash", { command }, "fast"), null, command);
-    }
-    for (const command of ["awb workers --cwd . --json", "awb workers --cwd . extra", "awb workers --cwd $(pwd)", "awb workers --cwd .; pwd"]) {
-      assert.match(call("Bash", { command }, "fast").permissionDecisionReason, readOnlyDenial, command);
-    }
     for (const command of [
       ...githubApiReads,
       ...rejectedGithubApiCommands,
@@ -3604,6 +3598,12 @@ describe("policy hook", () => {
 
     test("unapproved Codex Managers can run only exact standalone Workbench reads", () => {
       enrol("manager");
+      const cwdReads = [
+        "agent-workbench workers --cwd .",
+        "agent-workbench workers --cwd=./repo",
+        "awb workers --cwd 'some dir'",
+        'awb workers --cwd="some dir"',
+      ];
       for (const program of ["awb", "agent-workbench"]) {
         for (const subcommand of ["workers", "status", "status --json", "version", "lanes", "lanes --json", "ops thermal now"]) {
           prompt("manager");
@@ -3614,9 +3614,24 @@ describe("policy hook", () => {
         prompt("manager");
         assert.equal(bash("manager", `${program} workers --cwd .`), null);
       }
+      for (const command of cwdReads) {
+        prompt("manager");
+        assert.equal(bash("manager", command), null, command);
+      }
+      if (windows) {
+        for (const command of [
+          'agent-workbench workers --cwd "C:\\Users\\Example User\\repo"',
+          "awb workers --cwd='C:\\Users\\Example User\\repo'",
+        ]) {
+          prompt("manager");
+          assert.equal(tool("manager", "PowerShell", { command, workdir: directory }), null, command);
+        }
+      }
       for (const command of ["awb update", "awb ops thermal gate -- pwd", "awb ops run-once unregistered-job",
         "awb workers | head", "awb workers && pwd", "awb workers; pwd", "awb version\npwd", "awb version\n",
-        "awb workers --cwd .; pwd", "awb workers --cwd . --json", "awb workers --cwd $(pwd)",
+        "awb workers --cwd .; pwd", "awb workers --cwd . --json", "awb workers --cwd . extra",
+        "awb workers --cwd", "awb workers --cwd=", "awb workers --cwd ''", 'awb workers --cwd=""',
+        "awb workers --cwd $(pwd)",
         "awb workers --help", "awb status -h", "awb workers --json", "awb --home elsewhere lanes",
         "awb --skills-cmd other status", "awb ops thermal now > out.txt", "FOO=bar awb workers", "./awb workers"]) {
         assert.equal(bash("manager", command).permissionDecision, "deny", command);
