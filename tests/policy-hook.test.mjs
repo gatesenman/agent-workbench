@@ -407,7 +407,7 @@ describe("policy hook", () => {
     "ostrom-goal complete lane\npwd",
     'ostrom-goal set lane --statement "$(pwd)"', "ostrom-goal set lane --statement `pwd`"];
 
-  test("Claude uses the active profile's native agent type for Worker edit and shell policy", () => {
+  test("Claude uses the active profile's native agent type for Worker edit and shell policy", async (t) => {
     bundle = workerBundle(WORKERS, [NEUTRAL_OVERRIDE]);
     bundle.profiles.neutral.tiers.fast.access = "read-only";
     fs.writeFileSync(workers, JSON.stringify(bundle));
@@ -432,6 +432,16 @@ describe("policy hook", () => {
       assert.match(call("Bash", { command }, "fast").permissionDecisionReason, readOnlyDenial, command);
     }
     assert.equal(call("Bash", { command: githubApiReads[0] }, "standard"), null);
+    for (const command of [
+      "awb workers --cwd . --json",
+      "awb workers --cwd . extra",
+      "awb workers --cwd $(pwd)",
+      "awb workers --cwd .; pwd",
+    ]) {
+      await t.test(command, () => {
+        assert.match(call("Bash", { command }, "fast")?.permissionDecisionReason ?? "", readOnlyDenial, command);
+      });
+    }
   });
 
   test("PowerShell fails closed for unapproved Managers and read-only Workers", () => {
