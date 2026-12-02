@@ -1456,30 +1456,23 @@ describe("workbench setup", () => {
     ]) {
       f.write(personal, JSON.stringify({ policy: { [key]: [base] } }));
       f.write(last, JSON.stringify({ policy: { [key]: [duplicate] } }));
-      const conflictWith = (previous) => (error) => {
+      const conflictAt = (source) => (error) => {
         assert.ok(error.message.includes(`duplicate policy.${key} ${identity}`), error.message);
-        assert.ok(error.message.includes(`${last}:1`), error.message);
-        assert.ok(error.message.includes(`${previous}:1`), error.message);
+        assert.ok(error.message.includes(`${source}:1`), error.message);
+        assert.ok(!error.message.includes(personal) || source === personal, error.message);
         return true;
       };
-      assert.throws(() => setup.workersBundle(), conflictWith(personal));
+      assert.throws(() => setup.workersBundle(), conflictAt(last));
       fs.renameSync(personal, first);
-      assert.throws(() => setup.workersBundle(), conflictWith(first));
+      assert.throws(() => setup.workersBundle(), conflictAt(first));
       fs.unlinkSync(first);
     }
   });
 
-  test("personal worker diagnostics retain fragment lines and overridden timeout compatibility", () => {
+  test("personal worker field diagnostics retain fragment lines", () => {
     const f = new Fixture();
     f.installOrchestration();
     const setup = new Setup(f.home);
-    const personal = f.personalFile("workers.yml");
-    f.write(personal, "defaults:\n  timeout_s: too-long\n");
-    f.write(f.overridePath, "defaults:\n  timeout_s: 900\n");
-    const bundle = setup.workersBundle();
-    assert.equal(bundle.base.defaults.timeout_s, 900);
-    assert.deepEqual(bundle.warnings, [`${personal}:2: defaults.timeout_s was overridden by a later valid value`]);
-
     const fragment = f.personalFile("workers.d/invalid.yml");
     f.write(fragment, "policy:\n  manager_model_pairs:\n    - thread: example-thread\n      model: ''\n");
     assert.throws(() => setup.workersBundle(), (error) => {
@@ -1496,8 +1489,7 @@ describe("workbench setup", () => {
     const fragment = f.personalFile("workers.d/broken.yml");
     f.write(fragment, "policy:\n  manager_threads: [\n");
     assert.throws(() => setup.workersBundle(), (error) => {
-      assert.ok(error.message.includes(`invalid YAML in ${fragment}: line 2, column`), error.message);
-      assert.match(error.message, /line 2, column/);
+      assert.ok(error.message.includes(`invalid YAML in ${fragment}: `) && error.message.includes("at line 3, column 1"), error.message);
       return true;
     });
   });

@@ -541,17 +541,17 @@ function personalWorkerConfig(personal, fragments, load) {
           if (seen.has(identity)) {
             const field = `policy.${key}[${index}]`;
             const line = lines.get(field);
-            throw new Conflict(`${file}${line ? `:${line}` : ""}: duplicate policy.${key} ${kind} ${JSON.stringify(value)}; already listed in ${seen.get(identity).file}${seen.get(identity).line ? `:${seen.get(identity).line}` : ""}`);
+            throw new Conflict(`${file}${line ? `:${line}` : ""}: duplicate policy.${key} ${kind} ${JSON.stringify(value)}`);
           }
           const field = `policy.${key}[${index}]`;
-          seen.set(identity, { file, line: lines.get(field) });
+          seen.set(identity, true);
         }
         combined.push(entry);
       }
     }
     if (combined) config.policy[key] = combined;
   }
-  return { config, sources, files: [[personal, config, loadedPersonal.lines]] };
+  return { config };
 }
 
 export function workerBundle(distributed, overlays = [], home = null, { personal, fragments = [] } = {}) {
@@ -596,11 +596,9 @@ export function workerBundle(distributed, overlays = [], home = null, { personal
     return parsed;
   };
   let config = load(distributed).config;
-  let personalSources = [];
   if (personal) {
     const personalLoaded = personalWorkerConfig(personal, fragments, load);
     config = mergeWorkers(config, personalLoaded.config);
-    personalSources = personalLoaded.files;
   }
   for (const overlay of overlays) if (present(overlay)) config = mergeWorkers(config, load(overlay).config);
   if (config.version !== 2) throw new Conflict("workers version must be 2; update workers.yml");
@@ -629,16 +627,7 @@ export function workerBundle(distributed, overlays = [], home = null, { personal
     }
     resolvedRules.push({ path: resolvePath(rulePath), profile: rule.profile });
   }
-  const warnings = [];
-  for (const [file, source, lines] of personalSources) {
-    const value = source.defaults?.timeout_s;
-    if (value !== undefined && (!isInt(value) || value <= 0) &&
-        isInt(config.defaults?.timeout_s) && config.defaults.timeout_s > 0 && config.defaults.timeout_s !== value) {
-      const line = lines.get("defaults.timeout_s");
-      warnings.push(`${file}${line ? `:${line}` : ""}: defaults.timeout_s was overridden by a later valid value`);
-    }
-  }
-  return Object.defineProperty({ base: resolveWorkerConfig(base), profiles, profile: selected, select: resolvedRules }, "warnings", { value: warnings });
+  return { base: resolveWorkerConfig(base), profiles, profile: selected, select: resolvedRules };
 }
 
 export function effectiveWorkers(bundle, cwd) {
@@ -651,10 +640,6 @@ export function effectiveWorkers(bundle, cwd) {
     }
   }
   return { ...clone(profile ? bundle.profiles[profile] : bundle.base), profile };
-}
-
-function reportWorkerWarnings(bundle) {
-  for (const warning of bundle?.warnings ?? []) console.error(`awb: warning: ${warning}`);
 }
 
 const digest = (data) => crypto.createHash("sha256").update(data).digest("hex");
@@ -1274,7 +1259,6 @@ export class Setup {
   workers(cwd) {
     const bundle = this.workersBundle();
     if (bundle === null) throw new Conflict("missing workers.yml; distribute orchestrate-harnesses first, then rerun awb workers");
-    reportWorkerWarnings(bundle);
     console.log(dumps(effectiveWorkers(bundle, cwd), { indent: 2 }));
   }
 
@@ -2141,7 +2125,6 @@ export class Setup {
       this.checkAgents(state, Object.keys(desired));
       const fragments = present(this.models) ? this.personalWorkerFragments() : [];
       const bundle = this.workersBundle({ fragments });
-      if (bundle) reportWorkerWarnings(bundle);
       const workersBytes = bundle ? serializeWorkers(bundle) : null;
       const currentWorkers = present(this.workersPath) ? read(this.workersPath) : null;
       const workersDrift = this.resolvedWorkersDrift(state, currentWorkers);
@@ -2307,7 +2290,6 @@ export class Setup {
     let bundle;
     try {
       bundle = this.workersBundle();
-      reportWorkerWarnings(bundle);
       if (!workersDrift && bundle && (!currentWorkers || !serializeWorkers(bundle).equals(currentWorkers))) {
         workersStatus = "outdated (run awb install to regenerate)";
       }
