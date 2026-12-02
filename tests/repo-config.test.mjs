@@ -82,3 +82,34 @@ test("rejects lexical and symlink paths outside the repository", (context) => {
   write(path.join(root, ".awb.yml"), "version: 1\nextends: linked/base.yml\n");
   assert.throws(() => loadRepositoryConfig(root), /escapes repository/);
 });
+
+test("uses authoritative Git markers and validates an existing entry", () => {
+  const fake = path.join(temporary, "fake-git");
+  fs.mkdirSync(path.join(fake, ".git"), { recursive: true });
+  assert.throws(() => loadRepositoryConfig(fake), /invalid Git repository marker/);
+  const root = repo("entry-check");
+  fs.mkdirSync(path.join(root, ".awb.yml"));
+  assert.throws(() => loadRepositoryConfig(root), /entry is not a file/);
+  fs.rmSync(path.join(root, ".awb.yml"), { recursive: true });
+  try { fs.symlinkSync(path.join(root, "missing.yml"), path.join(root, ".awb.yml")); }
+  catch (error) { if (["EPERM", "EACCES"].includes(error.code)) return; throw error; }
+  assert.throws(() => loadRepositoryConfig(root), /parent not found/);
+});
+
+test("rejects blank, rooted, and tagged input with source context", () => {
+  const root = repo("yaml-boundaries");
+  for (const parent of ["''", "'/absolute.yml'", "'C:relative.yml'"]) {
+    write(path.join(root, ".awb.yml"), `extends: ${parent}\n`);
+    assert.throws(() => loadRepositoryConfig(root), /\.awb\.yml: extends entries/);
+  }
+  write(path.join(root, ".awb.yml"), "!custom {version: 1}\n");
+  assert.throws(() => loadRepositoryConfig(root), /\.awb\.yml: document must be a plain mapping/);
+});
+
+test("resolves inherited paths from the declaring file", () => {
+  const root = repo("declaring-relative");
+  write(path.join(root, "nested", "child.yml"), "extends: base.yml\n");
+  write(path.join(root, "nested", "base.yml"), "rules: {nested: true}\n");
+  write(path.join(root, ".awb.yml"), "extends: nested/child.yml\n");
+  assert.deepEqual(loadRepositoryConfig(root).sources.map(({ source }) => source), ["nested/base.yml", "nested/child.yml", ".awb.yml"]);
+});

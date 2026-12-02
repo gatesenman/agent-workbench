@@ -1,8 +1,8 @@
 import fs from "node:fs";
 import path from "node:path";
 import { parseDocument } from "../vendor/yaml/index.js";
+import { isMap } from "../vendor/yaml/dist/nodes/identity.js";
 
-const isMapping = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
 const inside = (root, target) => {
   const relative = path.relative(root, target);
   return relative === "" || (!path.isAbsolute(relative) && relative !== ".." && !relative.startsWith(`..${path.sep}`));
@@ -13,12 +13,24 @@ function repositoryRoot(directory) {
   let current = fs.realpathSync(directory);
   while (true) {
     const marker = path.join(current, ".git");
+    let info;
     try {
-      fs.statSync(marker);
-      return current;
+      info = fs.lstatSync(marker);
     } catch (error) {
       if (error.code !== "ENOENT" && error.code !== "ENOTDIR") throw error;
     }
+    if (info?.isDirectory()) {
+      if (fs.statSync(path.join(marker, "HEAD")).isFile() && fs.statSync(path.join(marker, "objects")).isDirectory()) return current;
+      throw new Error(`invalid Git repository marker: ${marker}`);
+    }
+    if (info?.isFile()) {
+      const match = /^gitdir: (.+)\r?\n?$/.exec(fs.readFileSync(marker, "utf8"));
+      if (!match || !match[1].trim()) throw new Error(`invalid Git worktree marker: ${marker}`);
+      const gitdir = path.resolve(current, match[1].trim());
+      if (!fs.statSync(path.join(gitdir, "HEAD")).isFile()) throw new Error(`invalid Git worktree target: ${marker}`);
+      return current;
+    }
+    if (info) throw new Error(`invalid Git repository marker: ${marker}`);
     const parent = path.dirname(current);
     if (parent === current) return null;
     current = parent;
@@ -28,17 +40,20 @@ function repositoryRoot(directory) {
 function parseRepositoryDocument(text, source) {
   const document = parseDocument(text, { version: "1.2" });
   if (document.errors.length) throw new Error(`${source}: invalid YAML: ${document.errors[0].message}`);
+  if (!isMap(document.contents) || document.contents.tag) throw new Error(`${source}: document must be a plain mapping`);
+  if (document.contents.items.some((pair) => pair.key?.tag || pair.value?.tag)) throw new Error(`${source}: tagged values are unsupported`);
   const value = document.toJS();
-  if (!isMapping(value)) throw new Error(`${source}: document must be a mapping`);
   for (const key of Object.keys(value)) {
     if (!["version", "extends", "rules"].includes(key)) throw new Error(`${source}: unsupported field ${key}`);
   }
-  if (Object.hasOwn(value, "version") && (!Number.isInteger(value.version) || value.version < 1)) {
+  if (Object.hasOwn(value, "version") && (!Number.isSafeInteger(value.version) || value.version < 1)) {
     throw new Error(`${source}: version must be a positive integer`);
   }
   if (Object.hasOwn(value, "extends") && !(typeof value.extends === "string" || (Array.isArray(value.extends) && value.extends.every((parent) => typeof parent === "string")))) {
     throw new Error(`${source}: extends must be a path or a list of paths`);
   }
+  const parents = value.extends === undefined ? [] : Array.isArray(value.extends) ? value.extends : [value.extends];
+  for (const parent of parents) if (!parent.trim() || path.isAbsolute(parent) || /^[A-Za-z]:/.test(parent) || parent.startsWith("\\\\") || parent.startsWith("//")) throw new Error(`${source}: extends entries must be nonblank relative paths`);
   return value;
 }
 
@@ -53,10 +68,10 @@ export function loadRepositoryConfig(workingDirectory = process.cwd()) {
   while (inside(root, current)) {
     const candidate = path.join(current, ".awb.yml");
     try {
-      if (fs.statSync(candidate).isFile()) {
-        entry = candidate;
-        break;
-      }
+      const info = fs.lstatSync(candidate);
+      if (!info.isFile() && !info.isSymbolicLink()) throw new Error(`configuration entry is not a file: ${sourceName(root, candidate)}`);
+      entry = candidate;
+      break;
     } catch (error) {
       if (error.code !== "ENOENT" && error.code !== "ENOTDIR") throw error;
     }
@@ -80,16 +95,18 @@ export function loadRepositoryConfig(workingDirectory = process.cwd()) {
     }
     if (!inside(root, real)) throw new Error(`configuration path escapes repository: ${sourceName(root, lexical)}`);
     if (!fs.statSync(real).isFile()) throw new Error(`configuration parent is not a file: ${sourceName(root, real)}`);
-    if (active.has(real)) throw new Error(`configuration inheritance cycle at ${sourceName(root, real)}`);
-    if (visited.has(real)) return;
+    const info = fs.statSync(real);
+    const identity = `${info.dev}:${info.ino}`;
+    if (active.has(identity)) throw new Error(`configuration inheritance cycle at ${sourceName(root, real)}`);
+    if (visited.has(identity)) return;
 
-    active.add(real);
+    active.add(identity);
     const source = sourceName(root, real);
     const value = parseRepositoryDocument(fs.readFileSync(real, "utf8"), source);
     const parents = value.extends === undefined ? [] : Array.isArray(value.extends) ? value.extends : [value.extends];
-    for (const parent of parents) visit(path.resolve(path.dirname(real), parent));
-    active.delete(real);
-    visited.add(real);
+    for (const parent of parents) visit(path.resolve(path.dirname(lexical), parent));
+    active.delete(identity);
+    visited.add(identity);
     sources.push({ source, value });
   };
   visit(entry);
