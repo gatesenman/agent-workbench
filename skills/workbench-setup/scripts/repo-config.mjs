@@ -9,34 +9,6 @@ const inside = (root, target) => {
 };
 const sourceName = (root, file) => path.relative(root, file).split(path.sep).join("/");
 
-function repositoryRoot(directory) {
-  let current = fs.realpathSync(directory);
-  while (true) {
-    const marker = path.join(current, ".git");
-    let info;
-    try {
-      info = fs.lstatSync(marker);
-    } catch (error) {
-      if (error.code !== "ENOENT" && error.code !== "ENOTDIR") throw error;
-    }
-    if (info?.isDirectory()) {
-      if (fs.statSync(path.join(marker, "HEAD")).isFile() && fs.statSync(path.join(marker, "objects")).isDirectory()) return current;
-      throw new Error(`invalid Git repository marker: ${marker}`);
-    }
-    if (info?.isFile()) {
-      const match = /^gitdir: (.+)\r?\n?$/.exec(fs.readFileSync(marker, "utf8"));
-      if (!match || !match[1].trim()) throw new Error(`invalid Git worktree marker: ${marker}`);
-      const gitdir = path.resolve(current, match[1].trim());
-      if (!fs.statSync(path.join(gitdir, "HEAD")).isFile()) throw new Error(`invalid Git worktree target: ${marker}`);
-      return current;
-    }
-    if (info) throw new Error(`invalid Git repository marker: ${marker}`);
-    const parent = path.dirname(current);
-    if (parent === current) return null;
-    current = parent;
-  }
-}
-
 function parseRepositoryDocument(text, source) {
   const document = parseDocument(text, { version: "1.2" });
   if (document.errors.length) throw new Error(`${source}: invalid YAML: ${document.errors[0].message}`);
@@ -58,10 +30,10 @@ function parseRepositoryDocument(text, source) {
 }
 
 /** Load the nearest repository .awb.yml and its parents, oldest parent first. */
-export function loadRepositoryConfig(workingDirectory = process.cwd()) {
+export function loadRepositoryConfig(repositoryDirectory, workingDirectory = repositoryDirectory) {
+  const root = fs.realpathSync(repositoryDirectory);
   const start = fs.realpathSync(workingDirectory);
-  const root = repositoryRoot(start);
-  if (!root) return null;
+  if (!inside(root, start)) return { root, sources: [] };
 
   let current = start;
   let entry = null;
@@ -104,7 +76,7 @@ export function loadRepositoryConfig(workingDirectory = process.cwd()) {
     const source = sourceName(root, real);
     const value = parseRepositoryDocument(fs.readFileSync(real, "utf8"), source);
     const parents = value.extends === undefined ? [] : Array.isArray(value.extends) ? value.extends : [value.extends];
-    for (const parent of parents) visit(path.resolve(path.dirname(lexical), parent));
+    for (const parent of parents) visit(path.resolve(path.dirname(real), parent));
     active.delete(identity);
     visited.add(identity);
     sources.push({ source, value });

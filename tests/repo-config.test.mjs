@@ -10,7 +10,6 @@ after(() => fs.rmSync(temporary, { recursive: true, force: true }));
 const repo = (name) => {
   const root = path.join(temporary, name);
   fs.mkdirSync(root, { recursive: true });
-  fs.mkdirSync(path.join(root, ".git"));
   return root;
 };
 const write = (file, text) => {
@@ -18,13 +17,13 @@ const write = (file, text) => {
   fs.writeFileSync(file, text);
 };
 
-test("returns no sources without a config and stops discovery at the repository root", () => {
+test("returns no sources without a config and stops discovery at the explicit root", () => {
   const outer = repo("boundary");
   const root = path.join(outer, "worktree");
-  fs.mkdirSync(path.join(root, ".git"), { recursive: true });
   write(path.join(outer, ".awb.yml"), "version: 1\nrules: {}\n");
   fs.mkdirSync(path.join(root, "nested"));
-  assert.deepEqual(loadRepositoryConfig(path.join(root, "nested")), { root, sources: [] });
+  assert.deepEqual(loadRepositoryConfig(root, path.join(root, "nested")), { root, sources: [] });
+  assert.deepEqual(loadRepositoryConfig(root, outer), { root, sources: [] });
 });
 
 test("discovers the nearest config and resolves parents before children with stable origins", () => {
@@ -33,7 +32,7 @@ test("discovers the nearest config and resolves parents before children with sta
   write(path.join(root, "shared.yml"), "version: 1\nextends: base.yml\nrules: {shared: {mode: deny}}\n");
   write(path.join(root, ".awb.yml"), "version: 1\nextends: [base.yml, shared.yml]\nrules: {local: {mode: ask}}\n");
   write(path.join(root, "nested", ".awb.yml"), "version: 1\nrules: {nested: {mode: deny}}\n");
-  const config = loadRepositoryConfig(path.join(root, "nested"));
+  const config = loadRepositoryConfig(root, path.join(root, "nested"));
   assert.deepEqual(config.sources.map(({ source }) => source), ["nested/.awb.yml"]);
   const inherited = loadRepositoryConfig(root);
   assert.deepEqual(inherited.sources.map(({ source }) => source), ["base.yml", "shared.yml", ".awb.yml"]);
@@ -83,10 +82,7 @@ test("rejects lexical and symlink paths outside the repository", (context) => {
   assert.throws(() => loadRepositoryConfig(root), /escapes repository/);
 });
 
-test("uses authoritative Git markers and validates an existing entry", () => {
-  const fake = path.join(temporary, "fake-git");
-  fs.mkdirSync(path.join(fake, ".git"), { recursive: true });
-  assert.throws(() => loadRepositoryConfig(fake), /invalid Git repository marker/);
+test("validates an existing entry without requiring Git metadata", () => {
   const root = repo("entry-check");
   fs.mkdirSync(path.join(root, ".awb.yml"));
   assert.throws(() => loadRepositoryConfig(root), /entry is not a file/);
