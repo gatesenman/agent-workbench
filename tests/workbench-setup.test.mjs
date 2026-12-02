@@ -2492,6 +2492,41 @@ process.stdout.write(${JSON.stringify(stdout)});
     assert.equal(JSON.parse(f.run("status").stdout).codex_trust.Bash, "trusted");
   });
 
+  test("post-update trust prompt accepts explicit consent on a real terminal", { skip: !hasPythonPty && "Python PTY unavailable" }, () => {
+    const f = new Fixture();
+    f.installOrchestration();
+    f.run("install");
+    const command = [process.execPath, f.script, "--home", f.home, "install", "--post-update-keys", Buffer.from("[]").toString("base64")];
+    const runner = [
+      "import os, pty, re, select, sys",
+      "pid, fd = pty.fork()",
+      "if pid == 0: os.execvpe(sys.argv[2], sys.argv[2:], os.environ)",
+      "output, answered, status = bytearray(), False, None",
+      "prompt = re.compile(rb\"Trust awb's Codex hooks now\\? \\[y/N\\]\")",
+      "while True:",
+      "    ready, _, _ = select.select([fd], [], [], 0.1)",
+      "    if ready:",
+      "        try: chunk = os.read(fd, 4096)",
+      "        except OSError: break",
+      "        if not chunk: break",
+      "        output.extend(chunk)",
+      "        if not answered and prompt.search(output): os.write(fd, sys.argv[1].encode()); answered = True",
+      "    if not ready:",
+      "        finished, child_status = os.waitpid(pid, os.WNOHANG)",
+      "        if finished: status = child_status; break",
+      "sys.stdout.buffer.write(output)",
+      "if status is None: _, status = os.waitpid(pid, 0)",
+      "sys.exit(os.waitstatus_to_exitcode(status))",
+    ].join("\n");
+    const result = spawnSync("python3", ["-c", runner, "y\n", ...command], {
+      encoding: "utf8", timeout: 10_000, env: { ...process.env, XDG_CONFIG_HOME: "" },
+    });
+    const stdout = result.stdout ?? "";
+    assert.equal(result.status, 0, stdout + (result.stderr ?? ""));
+    assert.match(stdout, /Trust awb's Codex hooks now\? \[y\/N\]/);
+    assert.equal(f.stateJson().codex_trust.length, CODEX_LABELS.length);
+  });
+
   test("install leaves Codex hooks untrusted until trust is run", () => {
     const f = new Fixture();
     f.installOrchestration();
@@ -2548,6 +2583,85 @@ process.stdout.write(${JSON.stringify(stdout)});
     assert.ok(left.includes("sha256:foreign"));
     assert.ok(left.includes("sha256:edited"));
     assert.ok(!left.includes("stop:0:0"));
+  });
+
+  test("post-update trust guides without changing occupied tables", () => {
+    const f = new Fixture();
+    f.installOrchestration();
+    f.run("install");
+    const config = path.join(f.home, ".codex/config.toml");
+    const trusted = new Setup(f.home);
+    trusted.confirmCodexTrust = () => true;
+    quiet(() => trusted.trust());
+    const edited = read(config).toString("utf8").replace(/trusted_hash = "sha256:[^"]+"/, 'trusted_hash = "sha256:edited"');
+    const foreignKey = `${f.codexHooksPath}:foreign:0:0`;
+    f.write(config, edited + `\n[hooks.state.${JSON.stringify(foreignKey)}]\ntrusted_hash = "sha256:foreign"\n`);
+    const before = read(config);
+    const setup = new Setup(f.home);
+    setup.confirmCodexTrust = () => assert.fail("occupied keys must not prompt");
+    const messages = quiet(() => setup.postUpdateCodexTrust(new Set()));
+    assert.ok(messages.some((line) => line.includes("/hooks in Codex") && CODEX_LABELS.some((label) => line.includes(label))));
+    assert.deepEqual(read(config), before);
+  });
+
+  test("post-update trust asks only for candidate keys and preserves a decline", () => {
+    const f = new Fixture();
+    f.installOrchestration();
+    f.run("install");
+    const setup = new Setup(f.home);
+    let prompts = 0;
+    setup.confirmCodexTrust = () => { prompts += 1; return false; };
+    const messages = quiet(() => setup.postUpdateCodexTrust(new Set()));
+    assert.equal(prompts, 1);
+    assert.ok(messages.some((line) => line.includes("Run /hooks in Codex once")));
+    assert.deepEqual(f.stateJson().codex_trust, []);
+    assert.ok(!exists(path.join(f.home, ".codex/config.toml")) || !read(path.join(f.home, ".codex/config.toml")).includes("hooks.state"));
+  });
+
+  test("post-update trust records only explicitly approved new keys", () => {
+    const f = new Fixture();
+    f.installOrchestration();
+    f.run("install");
+    const setup = new Setup(f.home);
+    let prompts = 0;
+    setup.confirmCodexTrust = () => { prompts += 1; return true; };
+    quiet(() => setup.postUpdateCodexTrust(new Set()));
+    assert.equal(prompts, 1);
+    assert.equal(f.stateJson().codex_trust.length, CODEX_LABELS.length);
+    assert.equal((read(path.join(f.home, ".codex/config.toml")).toString("utf8").match(/\[hooks\.state\./g) ?? []).length, CODEX_LABELS.length);
+  });
+
+  test("post-update trust does not repeat a prompt for unchanged untrusted keys", () => {
+    const f = new Fixture();
+    f.installOrchestration();
+    f.run("install");
+    const previousKeys = CODEX_LABELS.map((label) => {
+      const event = label === "Stop" || label === "UserPromptSubmit" ? label : "PreToolUse";
+      return codexHookKey(f.codexHooksPath, event, event === "PreToolUse" ? CODEX_MATCHERS.indexOf(label) : 0);
+    });
+    const setup = new Setup(f.home);
+    setup.confirmCodexTrust = () => assert.fail("unchanged untrusted keys must not prompt");
+    const messages = quiet(() => setup.postUpdateCodexTrust(new Set(previousKeys)));
+    assert.deepEqual(messages, []);
+    assert.deepEqual(f.stateJson().codex_trust, []);
+  });
+
+  test("post-update modified-key guidance does not suppress the new-key consent prompt", () => {
+    const f = new Fixture();
+    f.installOrchestration();
+    f.run("install");
+    const config = path.join(f.home, ".codex/config.toml");
+    const key = codexHookKey(f.codexHooksPath, "PreToolUse", 0);
+    f.write(config, `[hooks.state.${JSON.stringify(key)}]\ntrusted_hash = "sha256:foreign"\n`);
+    const before = read(config);
+    const setup = new Setup(f.home);
+    let prompts = 0;
+    setup.confirmCodexTrust = () => { prompts += 1; return false; };
+    const messages = quiet(() => setup.postUpdateCodexTrust(new Set()));
+    assert.equal(prompts, 1);
+    assert.ok(messages.some((line) => line.includes("Agent|spawn_agent") && line.includes("/hooks in Codex")));
+    assert.ok(messages.some((line) => line.includes("Run awb trust (or /hooks in Codex once)")));
+    assert.deepEqual(read(config), before);
   });
 
   test("null settings sections are reported as invalid configuration", () => {

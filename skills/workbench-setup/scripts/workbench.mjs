@@ -1688,7 +1688,7 @@ export class Setup {
   }
 
   // Append whole owned hooks.state tables to config.toml and remove only unmodified owned ones.
-  codexTrustPlans(state, plans, items, { uninstall = false } = {}) {
+  codexTrustPlans(state, plans, items, { uninstall = false, pendingKeys, preserveOccupied = false } = {}) {
     const owned = state?.codex_trust ?? [];
     const [data] = this.nativeConfig("codex");
     if (data === null) {
@@ -1700,6 +1700,10 @@ export class Setup {
     const wanted = new Map(uninstall ? [] : items.map((item) => [item.key, item]));
     const record = [];
     for (const entry of owned) {
+      if (preserveOccupied) {
+        record.push(entry);
+        continue;
+      }
       const item = wanted.get(entry.key);
       const at = text.lastIndexOf(entry.text);
       if (at === -1) continue;
@@ -1715,8 +1719,9 @@ export class Setup {
     const pending = [];
     for (const item of items) {
       const existing = states[item.key];
-      if (existing === undefined) pending.push(item);
-      else if (!isDict(existing) || existing.trusted_hash !== item.hash) {
+      if (existing === undefined) {
+        if (!pendingKeys || pendingKeys.has(item.key)) pending.push(item);
+      } else if (!isDict(existing) || existing.trusted_hash !== item.hash) {
         messages.push(`left foreign or changed Codex hooks.state entry unchanged: ${item.key}`);
       }
     }
@@ -1753,6 +1758,32 @@ export class Setup {
       const existing = states[item.key];
       return [item.label, existing === undefined ? "untrusted" : isDict(existing) && existing.trusted_hash === item.hash ? "trusted" : "modified"];
     }));
+  }
+
+  postUpdateCodexTrust(previousKeys) {
+    this.withLock(() => {
+      const [state] = this.preflight({ status: true });
+      if (!state) return;
+      const [owned, , lists] = this.codexHookPlans(state, new Map(), { status: true });
+      const items = this.codexTrustItems(owned, lists);
+      const candidates = new Set(items.filter((item) => !previousKeys.has(item.key)).map((item) => item.key));
+      const plans = new Map();
+      const [record, messages] = this.codexTrustPlans(state, plans, items, { pendingKeys: candidates, preserveOccupied: true });
+      const statuses = this.codexTrustStatus(items);
+      const modified = Object.entries(statuses).filter(([, status]) => status === "modified").map(([label]) => label);
+      if (plans.has(this.codexSettings)) this.backup("codex_settings", this.codexSettings);
+      if (plans.size) {
+        plans.set(this.statePath, ["file", Buffer.from(dumps({ ...state, codex_trust: record }, { indent: 2, sortKeys: true }) + "\n"), 0o600]);
+        transaction(plans, () => { for (const [file, plan] of plans) atomic(file, plan[1]); });
+      }
+      if (modified.length) console.log(`Codex hooks ${modified.join(", ")} have changed trust entries; open /hooks in Codex to review them.`);
+      for (const message of messages) {
+        if (message.startsWith("left foreign or changed Codex hooks.state entry unchanged:")) continue;
+        console.log(message === "Run /hooks in Codex once to trust awb's Codex hooks."
+          ? "Run awb trust (or /hooks in Codex once) to trust awb's Codex hooks."
+          : message);
+      }
+    });
   }
 
   backupName(file) {
@@ -2568,8 +2599,14 @@ export class Setup {
       !present(path.join(this.home, ".agents/skills", name)));
     const args = command ? shellSplit(command) : ["npx", "--yes", "skills@1.7.4"];
     if (!args.length) throw new Conflict("empty skills command; provide an executable command with --skills-cmd");
+    let previousKeys = [];
     this.withLock(() => {
       this.preflight({ config: false });
+      const [before] = this.preflight({ status: true, config: false });
+      if (before) {
+        const [owned, , lists] = this.codexHookPlans(before, new Map(), { status: true });
+        previousKeys = this.codexTrustItems(owned, lists).map((item) => item.key);
+      }
       if (stale.length) {
         for (const name of stale) delete native.skills[name];
         const temporary = `${lockFile}.${process.pid}.tmp`;
@@ -2591,7 +2628,8 @@ export class Setup {
       this.preflight({ config: false });
     });
     // Fresh process loads the newly distributed code, after releasing our lock.
-    const installed = spawnSync(process.execPath, [this.script, "--home", this.home, "install"], { stdio: "inherit" });
+    const priorKeys = Buffer.from(JSON.stringify(previousKeys)).toString("base64");
+    const installed = spawnSync(process.execPath, [this.script, "--home", this.home, "install", "--post-update-keys", priorKeys], { stdio: "inherit" });
     if (installed.error) throw installed.error;
     return installed.status ?? 1;
   }
@@ -2791,12 +2829,12 @@ const USAGE = "usage: awb [--home HOME] [--skills-cmd SKILLS_CMD] [--cwd CWD] " 
   `{${Object.keys(COMMANDS).join(",")}}`;
 
 function parseArguments(argv) {
-  const options = { home: os.homedir(), skillsCmd: undefined, cwd: process.cwd(), workspace: undefined, command: undefined, json: false, verbose: false, antigravity: false, help: false, helpCommand: undefined };
+  const options = { home: os.homedir(), skillsCmd: undefined, cwd: process.cwd(), workspace: undefined, postUpdateKeys: undefined, command: undefined, json: false, verbose: false, antigravity: false, help: false, helpCommand: undefined };
   const fail = (message) => {
     console.error(`${USAGE}\nawb: error: ${message}`);
     process.exit(2);
   };
-  const flags = { "--home": "home", "--skills-cmd": "skillsCmd", "--cwd": "cwd", "--workspace": "workspace" };
+  const flags = { "--home": "home", "--skills-cmd": "skillsCmd", "--cwd": "cwd", "--workspace": "workspace", "--post-update-keys": "postUpdateKeys" };
   for (let index = 0; index < argv.length; index++) {
     if (argv[index] === "--help" || argv[index] === "-h") {
       options.help = true;
@@ -2833,6 +2871,7 @@ function parseArguments(argv) {
   if (options.workspace !== undefined && (!options.antigravity || !["install", "uninstall"].includes(options.command))) {
     fail("--workspace requires install or uninstall with --antigravity");
   }
+  if (options.postUpdateKeys !== undefined && options.command !== "install") fail("--post-update-keys requires install");
   if (options.command === "help") {
     options.command = undefined;
     options.help = true;
@@ -2905,6 +2944,7 @@ export function main(argv = process.argv.slice(2)) {
     else if (args.command === "trust") setup.trust();
     else if (args.command === "install") {
       setup.install({ skipWorkspace: args.workspace, fromSetup: args.fromSetup });
+      if (args.postUpdateKeys !== undefined) setup.postUpdateCodexTrust(new Set(JSON.parse(Buffer.from(args.postUpdateKeys, "base64").toString("utf8"))));
       if (args.fromSetup) {
         const report = setup.status({ internalSetup: true });
         if (Object.values(report.codex_trust).some((status) => status === "untrusted")) setup.trust();
