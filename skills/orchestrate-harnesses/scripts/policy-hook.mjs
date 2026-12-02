@@ -237,10 +237,14 @@ function nextSequence(stateDir, thread) {
 
 const footerIdPrefix = (thread) => `${thread.slice(-8)}:`;
 
-function stampFooter(args, stateDir) {
-  const message = dict(args).message;
+function stampFooter(args, stateDir, defaultRequest = false) {
+  let message = dict(args).message;
   if (typeof message !== "string") return null;
-  const matches = [...message.matchAll(FOOTER)];
+  let matches = [...message.matchAll(FOOTER)];
+  if (!matches.length && defaultRequest) {
+    message += `${message.trimEnd() ? "\n\n" : ""}-- WB_MSG kind=request re=none`;
+    matches = [...message.matchAll(FOOTER)];
+  }
   const identity = t3Identity();
   if (!matches.length || !identity?.[1] || stateDir === null) return null;
   const last = matches[matches.length - 1];
@@ -2276,14 +2280,16 @@ async function main() {
         "A Bash command that changes files or state", stateFile);
     }
     if (!decision && typeof tool === "string" && tool.endsWith("t3_thread_send")) {
+      let caller;
+      let target;
       if (/^(?:mcp__t3_code(?:_direct)?__)?t3_thread_send$/.test(normalizedTool)) {
-        let caller = agyThread ?? codexThread;
+        caller = agyThread ?? codexThread;
         if (codex && (sessionEnrolled || !codexTopLevel)) {
           caller = await t3Thread(event.session_id, { sessionDriver: "codex" });
         }
         if (!agy && (!codex || !mainLoop || workerContext)) caller ??= await t3Thread(thread);
         const sendingWorker = !mainLoop || workerContext || caller?.relationship === "subagent";
-        const target = typeof args?.threadId === "string" ? args.threadId.trim() : "";
+        target = typeof args?.threadId === "string" ? args.threadId.trim() : "";
         if (sendingWorker && target && args.mode !== "queue" && isManagerSendTarget(workers, event, args, target, caller)) {
           role = "worker";
           emitPreToolUse("deny", 'Worker sends to a Manager must use mode: "queue" so they never steer a Manager turn ' +
@@ -2296,7 +2302,9 @@ async function main() {
           return;
         }
       }
-      const stamped = stampFooter(args, workers ? path.dirname(workers) : null);
+      const defaultRequest = mainLoop && !workerContext && target &&
+        isManagerSendTarget(workers, event, args, target, caller);
+      const stamped = stampFooter(args, workers ? path.dirname(workers) : null, defaultRequest);
       if (stamped) emitUpdate(stamped, { message: stamped.message });
       else if (agy) emitPreToolUse("allow");
       return;
