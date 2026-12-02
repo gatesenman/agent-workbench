@@ -1779,17 +1779,23 @@ function isOneShotGithubRead(command) {
 // A skills-only update can leave an older CLI installed that still sends messages.
 const WORKBENCH_GLOBAL_VALUE_OPTIONS = new Set(["--home", "--skills-cmd", "--cwd", "--workspace"]);
 const WORKBENCH_GLOBAL_BOOLEAN_OPTIONS = new Set(["--json", "--antigravity", "--help", "-h"]);
+const WORKBENCH_WORKERS_BOOLEAN_OPTIONS = new Set([...WORKBENCH_GLOBAL_BOOLEAN_OPTIONS, "--verbose"]);
 const ESCALATION_VALUE_OPTIONS = new Set(["--kind", "--summary", "--option", "--deadline", "--lane", "--source-thread", "--re", "--home"]);
 
-function hasEscalationSend(args) {
+function workbenchSubcommandIndex(args, booleanOptions = WORKBENCH_GLOBAL_BOOLEAN_OPTIONS) {
   let index = 0;
   while (index < args.length) {
     const word = args[index];
     const [flag] = word.split("=", 1);
     if (WORKBENCH_GLOBAL_VALUE_OPTIONS.has(flag)) index += word === flag ? 2 : 1;
-    else if (WORKBENCH_GLOBAL_BOOLEAN_OPTIONS.has(word)) index++;
+    else if (booleanOptions.has(word)) index++;
     else break;
   }
+  return index;
+}
+
+function hasEscalationSend(args) {
+  let index = workbenchSubcommandIndex(args);
   if (args[index++] !== "escalate") return false;
   for (; index < args.length; index++) {
     const word = args[index];
@@ -1811,7 +1817,9 @@ function isReadOnlyWorkbenchCommand(command, nativeWindows) {
 
 // A single argv-style command. Quoted text may contain shell punctuation, but
 // the shell must not be able to run another command or change its redirections.
-const STANDALONE_SHELL_WORD = String.raw`(?:[^ \t\r\n'"\\$\x60<>;&|()*?\[\]{}#!]|\\[^\r\n]|'[^']*'|"(?:[^"\\$\x60]|\\[^\r\n])*")`;
+const POSIX_LITERAL_SHELL_WORD = String.raw`(?:[^ \t\r\n'"\\$\x60<>;&|()*?\[\]{}#!~]|\\[^\r\n]|'[^']*'|"(?:[^"\\$\x60]|\\[^\r\n])*")`;
+const POSIX_LITERAL_COMMAND = new RegExp(String.raw`^[ \t]*${POSIX_LITERAL_SHELL_WORD}+(?:[ \t]+${POSIX_LITERAL_SHELL_WORD}+)*[ \t]*(?![\s\S])`);
+const STANDALONE_SHELL_WORD = `(?:${POSIX_LITERAL_SHELL_WORD}|~)`;
 const STANDALONE_SHELL = new RegExp(String.raw`^[ \t]*([a-z-]+)(?:[ \t]+${STANDALONE_SHELL_WORD}+)*[ \t]*(?![\s\S])`);
 const ESCALATION_READ = new RegExp(String.raw`^[ \t]*(?:awb|agent-workbench)[ \t]+escalate(?:[ \t]+${STANDALONE_SHELL_WORD}+)*[ \t]*(?![\s\S])`);
 // Git and ripgrep can run helpers configured outside the command line.
@@ -1824,30 +1832,35 @@ const WINDOWS_STANDALONE = new RegExp(String.raw`^[ \t]*([a-z.-]+)(?:[ \t]+${WIN
 const WINDOWS_ESCALATION_READ = new RegExp(String.raw`^[ \t]*(?:awb|agent-workbench)(?:\.cmd|\.exe)?[ \t]+escalate(?:[ \t]+${WINDOWS_LITERAL_WORD})*[ \t]*(?![\s\S])`, "i");
 const WINDOWS_READS = new Set([...LOCAL_READS, "get-content", "get-childitem", "get-location"]);
 
-function mutatingBash(command, allowMemoryRedirect = false) {
+function classifyBashWrite(command, allowMemoryRedirect = false) {
   let commands;
   try {
-    if (hasOutputRedirect(shlex(command, true, true), allowMemoryRedirect)) return true;
+    if (hasOutputRedirect(shlex(command, true, true), allowMemoryRedirect)) return "write";
     commands = shellCommands(command);
   } catch {
-    return true; // A parse failure cannot establish that the command is read-only.
+    return "write"; // A parse failure cannot establish that the command is read-only.
   }
+  let workersRead = false;
   for (const words of commands) {
     const statement = commandWords(afterCdPrefix(words));
     const [argv] = gitCommand(statement);
-    if (argv && MUTATING_GIT.has(argv[0])) return true;
+    if (argv && MUTATING_GIT.has(argv[0])) return "write";
     const [executable, operation, ...args] = statement;
     const program = executableName(executable);
+    if (program === "awb" || program === "agent-workbench") {
+      const workbenchArgs = statement.slice(1);
+      if (hasEscalationSend(workbenchArgs)) return "write";
+      workersRead ||= workbenchArgs[workbenchSubcommandIndex(workbenchArgs, WORKBENCH_WORKERS_BOOLEAN_OPTIONS)] === "workers";
+    }
     if (["tee", "rm", "mv", "cp", "mkdir", "touch", "chmod"].includes(program) ||
         program === "ostrom-goal" ||
         (program === "sed" && words.some((word) => word === "-i" || word.startsWith("-i"))) ||
         (["npm", "pnpm", "yarn"].includes(program) && ["install", "publish"].includes(operation)) ||
         (program === "pip" && operation === "install") ||
         (program === "gh" && (operation === "api" || (operation === "run" && args[0] === "download"))) ||
-        (["awb", "agent-workbench"].includes(program) && hasEscalationSend(statement.slice(1))) ||
-        (program === "ssh" && words.length > 2)) return true;
+        (program === "ssh" && words.length > 2)) return "write";
   }
-  return false;
+  return workersRead && !POSIX_LITERAL_COMMAND.test(command) ? "nonliteral-workers" : null;
 }
 
 const OSTROM_GLOBAL_VALUE_FLAGS = new Set(["--db", "--socket"]);
@@ -2171,13 +2184,17 @@ async function main() {
     const agyManagementWrite = agyManagementTool && !agyManagementRead;
     const agyStateWrite = agyManagementWrite;
     const isPatch = codex && tool === "apply_patch";
+    const bashWrite = shellTool && !cleanCodexReview && !nativeWindowsShell ? classifyBashWrite(shellCommand) : null;
     const shellWrite = shellTool && !cleanCodexReview && (nativeWindowsShell
       ? !localRead && !isReadOnlyWorkbenchCommand(shellCommand, nativeWindowsShell) &&
         !(/^[ \t]*gh[ \t]+(?:pr|issue|run)[ \t]/.test(shellCommand) && isOneShotGithubRead(shellCommand))
-      : mutatingBash(shellCommand));
-    if ((isEdit || agyStateWrite || isPatch || shellWrite) &&
+      : bashWrite === "write");
+    if ((isEdit || agyStateWrite || isPatch || shellWrite || bashWrite === "nonliteral-workers") &&
         await readOnlyWorker(workers, event, agy, agyManager, agyThread)) {
-      emitPreToolUse("deny", "Read-only Workers cannot edit files or run shell commands that change files or state.", RULE.readOnlyWorker);
+      const reason = bashWrite === "nonliteral-workers"
+        ? "Read-only Workers must run `awb workers` or `agent-workbench workers` as a single literal command. Pass a literal path for `--cwd`."
+        : "Read-only Workers cannot edit files or run shell commands that change files or state.";
+      emitPreToolUse("deny", reason, RULE.readOnlyWorker);
       return;
     }
     let jobPathMatcher;
@@ -2326,7 +2343,7 @@ async function main() {
       }
     }
     if (enforceManager && !decision && isShell && shellWrite && !managerGoalCommand && !managerGithubRead &&
-        (host !== "claude" || nativeWindowsShell || mutatingBash(shellCommand, true))) {
+        (host !== "claude" || nativeWindowsShell || classifyBashWrite(shellCommand, true) === "write")) {
       decision = "deny";
       rule = RULE.managerShellWrite;
       reason = managerGateReason(nativeWindowsShell ? "A shell command outside the Windows read allowlist" :

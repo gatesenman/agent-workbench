@@ -113,6 +113,8 @@ The Antigravity workspace matcher uses an explicit list, and write tools omitted
 
 The shell classifier recognizes patterns such as output redirection, mutating Git commands, and common file operations. It does not analyze arbitrary scripts (such as `python -c`) or recognize every CLI mutation (such as `dd`, `install`, and `ln` without a shell output redirection). Writes through tools outside the hook's coverage remain possible. Use native permissions and isolation for a security boundary.
 
+When a read-only Worker uses a POSIX shell, the hook requires a recognized `awb workers` or `agent-workbench workers` call to be a single literal command. Pass a literal path for `--cwd`. Quote paths that contain spaces or shell punctuation. The CLI still handles extra literal arguments. It accepts `--json` and reports a usage error for an unexpected positional argument.
+
 ### Manager models for T3 thread creation
 
 Set `policy.manager_models` in your `workers.yml` override to a list of exact, nonblank model IDs, for example `[example/manager-model]`, then rerun `awb install`. Managers can launch or create threads with those models by including `L3 approval: <link to the approval>` on its own line in the launch text or each applicable thread prompt. The default `[]` grants no exception. Profiles can replace the list. Model changes require an explicit `threadId`. For targets in the optional `policy.manager_threads` list, Managers can select a model from `policy.manager_models` in addition to eligible L1/L2 models. This also works across hosts. This list does not enrol callers as Codex Managers. For this exception, with provider `codex`, model IDs match with or without a single `codex/` prefix.

@@ -434,6 +434,50 @@ describe("policy hook", () => {
     assert.equal(call("Bash", { command: githubApiReads[0] }, "standard"), null);
   });
 
+  test("POSIX read-only Workers need a literal Workbench workers command", () => {
+    bundle.profiles.codex.tiers["haiku-review"].access = "read-only";
+    fs.writeFileSync(workers, JSON.stringify(bundle));
+    const call = (command, agent_type = "haiku-review") =>
+      browserCall("child-session", "Bash", { command }, { agent_id: "child", agent_type });
+    const literalDenial = /as a single literal command.*literal path for `--cwd`/;
+
+    // The mock stage is only a string in the hook event. The fixture never runs it.
+    const mockWrite = "mock-write-intent";
+    const cases = [
+      ["semicolon", `--cwd .; ${mockWrite}`],
+      ["conditional AND", `--cwd . && ${mockWrite}`],
+      ["conditional OR", `--cwd . || ${mockWrite}`],
+      ["pipe", `--cwd . | ${mockWrite}`],
+      ["background separator", `--cwd . & ${mockWrite}`],
+      ["newline", `--cwd .\n${mockWrite}`],
+      ["dollar-parenthesis substitution", `--cwd $(${mockWrite})`],
+      ["double-quoted substitution", `--cwd \"$(${mockWrite})\"`],
+      ["backtick substitution", "--cwd `" + mockWrite + "`"],
+      ["input redirect", `--cwd . < ${mockWrite}`],
+      ["output redirect", `--cwd . > ${mockWrite}`, readOnlyDenial],
+      ["input process substitution", `--cwd <(${mockWrite})`],
+      ["output process substitution", `--cwd >(${mockWrite})`, readOnlyDenial],
+      ["parameter expansion", "--cwd \"$MOCK_CWD\""],
+    ];
+    for (const program of ["awb", "agent-workbench"]) {
+      for (const args of ["", " --cwd .", " --cwd='./space dir'", " --cwd './literal;$(text)'",
+        " --cwd . --json", " --cwd . extra"]) {
+        assert.equal(call(`${program} workers${args}`), null, `${program}${args}`);
+      }
+      assert.equal(call(`${program} --cwd . workers`), null);
+      assert.match(call(`${program} --cwd . workers; pwd`).permissionDecisionReason, literalDenial);
+      for (const [label, args, reason = literalDenial] of cases) {
+        const result = call(`${program} workers ${args}`);
+        assert.equal(result?.permissionDecision, "deny", `${program}: ${label}`);
+        assert.match(result.permissionDecisionReason, reason, `${program}: ${label}`);
+      }
+    }
+    assert.match(call("awb workers --cwd $(pwd)").permissionDecisionReason, literalDenial);
+    assert.equal(call("awb workers --cwd .; pwd", "haiku"), null);
+    assert.equal(browserCall("manager-session", "Bash", { command: "awb workers --cwd .; pwd" }), null);
+    assert.equal(call("pwd; cat notes.md"), null);
+  });
+
   test("PowerShell fails closed for unapproved Managers and read-only Workers", () => {
     bundle.profiles.codex.tiers["haiku-review"].access = "read-only";
     fs.writeFileSync(workers, JSON.stringify(bundle));
@@ -2754,6 +2798,8 @@ describe("policy hook", () => {
       const shell = (command) => ({ name: "run_command", args: { CommandLine: command } });
       for (const command of shellWrites) assert.match(workerCall(child, shell(command)).reason, readOnlyDenial);
       for (const command of shellReads) assert.deepEqual(workerCall(child, shell(command)), { decision: "allow" }, command);
+      assert.deepEqual(workerCall(child, shell("awb workers --cwd .")), { decision: "allow" });
+      assert.match(workerCall(child, shell("awb workers --cwd .; mock-write-intent")).reason, /single literal command/);
       assert.deepEqual(workerCall(writer, shell(shellWrites[0])), { decision: "allow" });
     });
 
@@ -3308,6 +3354,8 @@ describe("policy hook", () => {
           assert.match(decision.permissionDecisionReason, readOnlyDenial, flag);
         }
         if (!windows || name === "Bash") {
+          assert.equal(shell("awb workers --cwd ."), null);
+          assert.match(shell("awb workers --cwd .; mock-write-intent")?.permissionDecisionReason, /single literal command/);
           for (const prefix of ["--home .", "--home=.", "--skills-cmd tool", "--skills-cmd=tool",
             "--cwd 'some dir'", "--cwd='some dir'", "--json", "--antigravity", "--home=. --cwd . --json"]) {
             const command = `awb ${prefix} ${args} --send`;
