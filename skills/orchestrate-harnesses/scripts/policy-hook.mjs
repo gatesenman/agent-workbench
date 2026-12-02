@@ -533,40 +533,6 @@ function shellCommands(command, nativeWindows = false) {
   return commands;
 }
 
-function withoutHereDocBodies(command) {
-  const lines = command.match(/[^\n]*\n|[^\n]+$/g) ?? [];
-  const result = [];
-  let delimiters = [];
-  let quote = "";
-  for (const line of lines) {
-    if (delimiters.length) {
-      const [delimiter, stripTabs] = delimiters[0];
-      if (line.replace(/\r?\n$/, "").replace(stripTabs ? /^\t+/ : /$^/, "") === delimiter) delimiters.shift();
-      continue;
-    }
-    result.push(line);
-    for (let index = 0; index < line.length; index++) {
-      const char = line[index];
-      if (quote) {
-        if (char === quote && line[index - 1] !== "\\") quote = "";
-        continue;
-      }
-      if ((char === "'" || char === '"') && line[index - 1] !== "\\") { quote = char; continue; }
-      if (char === "\\") { index++; continue; }
-      if (char === "#" && (index === 0 || /\s/.test(line[index - 1]))) break;
-      if (char !== "<" || line[index + 1] !== "<" || line[index + 2] === "<") continue;
-      let start = index + 2;
-      const stripTabs = line[start] === "-";
-      if (stripTabs) start++;
-      while (line[start] === " " || line[start] === "\t") start++;
-      const match = /^(?:'([^']+)'|"([^\"]+)"|([^\s;&|()<>]+))/.exec(line.slice(start));
-      const delimiter = match?.[1] ?? match?.[2] ?? match?.[3];
-      if (delimiter) { delimiters.push([delimiter, stripTabs]); index = start + match[0].length - 1; }
-    }
-  }
-  return result.join("");
-}
-
 // Return git argv, honoring `git -C <directory> ...`.
 function gitCommand(words) {
   if (executableName(words[0]) !== "git") return [null, null];
@@ -1189,17 +1155,13 @@ function isCleanReadOnlyCodexExec(call, workers, event) {
 }
 
 function isAutomationShellCommand(command) {
+  if (/(?:^|[;&|\n]+)\s*(?:sudo\s+)?(?:crontab\b(?!\s+-[lr]\b)|systemctl\s+(?:enable|start|restart|daemon-reload)\b|(?:\S*\/)?systemd-run\b|at\b(?!q\b|rm\b)|nohup\b|daemonize\b|setsid\b)/i.test(command)) return true;
+  if (!command.includes("systemd-run")) return false;
   try {
-    return shellCommands(withoutHereDocBodies(command)).some((words) => {
+    return shellCommands(command).some((words) => {
       const statement = afterCdPrefix(words);
-      let [program, operation, ...args] = commandWords(statement);
-      if (path.basename(program ?? "") === "sudo") [program, operation, ...args] = args;
-      const executable = path.basename(program ?? "");
-      if (executable === "crontab") return !["-l", "-r"].includes(operation);
-      if (executable === "systemctl") return ["enable", "start", "restart", "daemon-reload"].includes(operation);
-      if (executable === "systemd-run") return true;
-      if (executable === "at") return !["q", "rm"].includes(operation);
-      if (["nohup", "daemonize", "setsid"].includes(executable)) return true;
+      const [program] = commandWords(statement);
+      if (path.basename(program ?? "") === "systemd-run") return true;
       const body = literalShellBody(statement);
       return Boolean(body && isAutomationShellCommand(body));
     });
@@ -1793,13 +1755,6 @@ function readOnlyGithubApi(args) {
 }
 
 function isOneShotGithubRead(command) {
-  const pipeline = /^([\s\S]*?)[ \t]+2>&1[ \t]*\|[ \t]*(head(?:[ \t]+(?:-[0-9]+|-n[ \t]+[0-9]+|--lines(?:=[0-9]+)?))?)[ \t]*(?![\s\S])/.exec(command);
-  if (pipeline) {
-    try {
-      if (hasOutputRedirect(shlex(command, true, true), false)) return false;
-    } catch { return false; }
-    return isOneShotGithubRead(pipeline[1]);
-  }
   // Accept only plain words and quoted literals so the shell and shlex see the same arguments.
   if (!/^[ \t]*gh(?:[ \t]+(?:[A-Za-z0-9._/:=,@+-]+|'[A-Za-z0-9 ._/:=,@+-]*'|"[A-Za-z0-9 ._/:=,@+-]*"))+[ \t]*(?![\s\S])/.test(command)) return false;
   try {
@@ -1889,8 +1844,7 @@ function mutatingBash(command, allowMemoryRedirect = false) {
         (program === "sed" && words.some((word) => word === "-i" || word.startsWith("-i"))) ||
         (["npm", "pnpm", "yarn"].includes(program) && ["install", "publish"].includes(operation)) ||
         (program === "pip" && operation === "install") ||
-        (program === "gh" && ((operation === "api" && !readOnlyGithubApi(args) && !isOneShotGithubRead(command)) ||
-          (operation === "run" && args[0] === "download"))) ||
+        (program === "gh" && (operation === "api" || (operation === "run" && args[0] === "download"))) ||
         (["awb", "agent-workbench"].includes(program) && hasEscalationSend(statement.slice(1))) ||
         (program === "ssh" && words.length > 2)) return true;
   }
