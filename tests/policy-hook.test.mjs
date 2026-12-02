@@ -3080,6 +3080,16 @@ describe("policy hook", () => {
     }
   });
 
+  test("Antigravity denies direct Ostrom connections for Managers and Workers", () => {
+    const command = "ostrom --db state.db connect --daemon";
+    for (const lastUserInput of [undefined, "Manager work approval: https://example.test/approval", "Role: Worker"]) {
+      const result = antigravity({ name: "run_command", args: { CommandLine: command } }, {},
+        lastUserInput ? { lastUserInput } : {});
+      assert.equal(result.decision, "deny", lastUserInput);
+      assert.match(result.reason, /Direct `ostrom connect` \(pairing or daemon\)/, lastUserInput);
+    }
+  });
+
   test("polling is denied", () => {
     for (const command of [
       "gh run watch 123", "gh run watch --help", "gh pr checks 1 --watch", "gh pr checks --watch=true", "gh pr checks 1 -w",
@@ -3201,6 +3211,27 @@ describe("policy hook", () => {
     }
   });
 
+  test("direct Ostrom pair and daemon connections are denied through every shell adapter", () => {
+    const commands = [
+      "ostrom connect", "ostrom connect --daemon",
+      "ostrom connect --server https://x --server-key-fingerprint " + "a".repeat(64),
+      "ostrom --json connect --daemon", "/usr/local/bin/ostrom connect", "ostrom.exe connect --daemon",
+      "ostrom --db state.db --socket ostrom.sock connect --daemon", "ostrom --unknown value connect --daemon",
+    ];
+    for (const command of commands) {
+      const result = invoke(JSON.stringify({ tool_name: "Bash", tool_input: { command } }));
+      assert.equal(result.permissionDecision, "deny", command);
+      assert.match(result.permissionDecisionReason, /Direct `ostrom connect` \(pairing or daemon\)/);
+    }
+    for (const command of ["echo ostrom connect", "ostrom status", "ostrom --json status", "git status"]) {
+      assert.equal(invoke(JSON.stringify({ tool_name: "Bash", tool_input: { command } })), null, command);
+    }
+    for (const command of ["ostrom --mystery connect --daemon", "ostrom connect '"]) {
+      const result = invoke(JSON.stringify({ tool_name: "Bash", tool_input: { command } }));
+      assert.equal(result.permissionDecision, "deny", command);
+    }
+  });
+
   describe("codex host", () => {
     const codexArgs = () => ["--host", "codex", "--workers", workers];
     const codex = (event, env) => {
@@ -3295,6 +3326,17 @@ describe("policy hook", () => {
           } else assert.equal(shell(command), null, command);
         }
       }
+    });
+
+    test("Codex denies direct Ostrom connections for Managers, approved Managers, and Workers", () => {
+      enrol("ostrom-manager");
+      const command = "ostrom --json connect --daemon";
+      prompt("ostrom-manager");
+      assert.match(bash("ostrom-manager", command).permissionDecisionReason, /Direct `ostrom connect` \(pairing or daemon\)/);
+      prompt("ostrom-manager", "Manager work approval: https://example.test/approval");
+      assert.match(bash("ostrom-manager", command).permissionDecisionReason, /Direct `ostrom connect` \(pairing or daemon\)/);
+      assert.match(tool("ostrom-worker", "Bash", { command }, { agent_id: "child", agent_type: "haiku" }).permissionDecisionReason,
+        /Direct `ostrom connect` \(pairing or daemon\)/);
     });
 
     test("Stop warns only for an enrolled Codex Manager", () => {

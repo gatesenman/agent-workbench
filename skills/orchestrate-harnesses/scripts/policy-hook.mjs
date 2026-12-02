@@ -40,6 +40,7 @@ const RULE = {
   unknownAutomation: "unknown-automation", oneShotJob: "one-shot-job", oneShotState: "one-shot-state", policyError: "policy-error",
   chiefInbox: "chief-inbox", workerSendMode: "worker-send-mode",
   antigravityAskQuestion: "antigravity-ask-question",
+  ostromConnect: "ostrom-connect",
 };
 const T3_MODEL = "Set target.model (and effort in target.options) for the Worker tier you chose " +
   "before dispatching with delegate_task.";
@@ -1849,7 +1850,43 @@ function mutatingBash(command, allowMemoryRedirect = false) {
   return false;
 }
 
+const OSTROM_GLOBAL_VALUE_FLAGS = new Set(["--db", "--socket"]);
+const OSTROM_CONNECT_DENIAL = "Direct `ostrom connect` (pairing or daemon) is disabled in the shell hook. Use the approved connection workflow.";
+
+function ostromConnectReason(command, nativeWindows = false) {
+  let commands;
+  try {
+    commands = shellCommands(command, nativeWindows);
+  } catch {
+    return /(?:^|[;&|][ \t]*)(?:[^ \t\r\n;&|]*[\\/])?ostrom(?:\.(?:cmd|exe))?\b[^\r\n]*\bconnect\b/i.test(command)
+      ? OSTROM_CONNECT_DENIAL
+      : null;
+  }
+  for (const words of commands) {
+    const statement = commandWords(afterCdPrefix(words));
+    const program = path.win32.basename(statement[0] ?? "").toLowerCase().replace(/\.(?:cmd|exe)$/, "");
+    if (program !== "ostrom") continue;
+    let index = 1;
+    while (index < statement.length && statement[index].startsWith("-")) {
+      const flag = statement[index++];
+      if (flag === "--json") continue;
+      if (OSTROM_GLOBAL_VALUE_FLAGS.has(flag)) {
+        if (!statement[index] || statement[index].startsWith("-")) return "Direct Ostrom connection commands with unparsed global options are disabled in the shell hook.";
+        index++;
+        continue;
+      }
+      if (statement.slice(index).includes("connect")) return OSTROM_CONNECT_DENIAL;
+      break;
+    }
+    if (statement[index] !== "connect") continue;
+    return OSTROM_CONNECT_DENIAL;
+  }
+  return null;
+}
+
 function classifyBash(command, event, manager, nativeWindows) {
+  const ostrom = ostromConnectReason(command, nativeWindows);
+  if (ostrom) return [ostrom, RULE.ostromConnect];
   try {
     const branch = protectedBranchGit(command, event, nativeWindows);
     if (branch) return [branch, RULE.protectedBranch];
