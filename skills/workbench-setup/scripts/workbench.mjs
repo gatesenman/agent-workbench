@@ -20,7 +20,7 @@ if (nodeMajor < 22 || (nodeMajor === 22 && nodeMinor < 20)) {
   console.error(`awb: Node 22.20 or newer is required (found ${process.versions.node}).`);
   process.exit(1);
 }
-const { isScalar, parseDocument, visit } = await import("../vendor/yaml/index.js");
+const { isScalar, LineCounter, parseDocument, visit } = await import("../vendor/yaml/index.js");
 const { parse: parseToml } = await import("../vendor/smol-toml/index.js");
 
 export const VERSION = "1";
@@ -103,9 +103,43 @@ const INTEGER_KEYS = new Set(["version", "timeout_s", "max_auto_rework", "everyM
 
 // Parse like PyYAML's safe_load: YAML 1.1, repeated keys keep the last value, keys must be strings
 // (YAML 1.1 reads `no`, `on` and `null` as non-strings), and floats are not accepted in integer fields.
+function workerSourceLines(document, lineCounter) {
+  const lines = new Map();
+  const mark = (node, field) => {
+    if (!node?.range) return;
+    const { line } = lineCounter.linePos(node.range[0]);
+    if (line > 0) lines.set(field, line);
+  };
+  const walk = (node, field) => {
+    if (!node) return;
+    mark(node, field);
+    if (Array.isArray(node.items)) {
+      if (node.items.every((item) => item && "key" in item && "value" in item)) {
+        for (const pair of node.items) {
+          const key = isScalar(pair.key) ? pair.key.value : undefined;
+          if (typeof key === "string") walk(pair.value, field ? `${field}.${key}` : key);
+        }
+      } else {
+        node.items.forEach((item, index) => walk(item, `${field}[${index}]`));
+      }
+    }
+  };
+  walk(document.contents, "");
+  return lines;
+}
+
 function parseWorkersYaml(text) {
-  const document = parseDocument(text, { version: "1.1", uniqueKeys: false, intAsBigInt: true });
-  if (document.errors.length) throw document.errors[0];
+  const lineCounter = new LineCounter();
+  const document = parseDocument(text, { version: "1.1", uniqueKeys: false, intAsBigInt: true, lineCounter });
+  if (document.errors.length) {
+    const error = document.errors[0];
+    const position = error.pos?.[0];
+    if (Number.isInteger(position)) {
+      const { line, col } = lineCounter.linePos(position);
+      error.message = `line ${line}, column ${col}: ${error.message}`;
+    }
+    throw error;
+  }
   visit(document, {
     Pair(_, pair) {
       if (isScalar(pair.key) && typeof pair.key.value !== "string") {
@@ -122,7 +156,7 @@ function parseWorkersYaml(text) {
     if (value !== null && typeof value === "object") return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, plain(item)]));
     return value;
   };
-  return plain(document.toJS());
+  return { config: plain(document.toJS()), lines: workerSourceLines(document, lineCounter) };
 }
 
 const isDict = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
@@ -183,14 +217,28 @@ export function mergeWorkers(base, overlay) {
 }
 
 function keys(value, allowed, where) {
-  if (!isDict(value)) throw new Conflict(`${where} must be a mapping; edit the named worker configuration and rerun the command`);
+  if (!isDict(value)) {
+    const error = new Conflict(`${where} must be a mapping; edit the named worker configuration and rerun the command`);
+    error.workerPath = where === "fragment policy" ? "policy" : where === "workers fragment" ? "" : where;
+    throw error;
+  }
   const permitted = new Set(Array.isArray(allowed) ? allowed : Object.keys(allowed));
   const unknown = Object.keys(value).filter((name) => !permitted.has(name));
-  if (unknown.length) throw new Conflict(`unknown keys in ${where}: ${unknown.join(", ")}; remove or correct those keys in workers.yml, then rerun the command`);
+  if (unknown.length) {
+    const error = new Conflict(`unknown keys in ${where}: ${unknown.join(", ")}; remove or correct those keys in workers.yml, then rerun the command`);
+    const prefix = where === "workers fragment" ? "" : where === "fragment policy" ? "policy" : where;
+    error.workerPath = prefix ? `${prefix}.${unknown[0]}` : unknown[0];
+    throw error;
+  }
 }
 
 const positive = (value) => typeof value === "number" && Number.isFinite(value) && value > 0;
 const nonEmptyString = (value) => typeof value === "string" && value !== "";
+function workerFieldConflict(message, field) {
+  const error = new Conflict(message);
+  error.workerPath = field;
+  throw error;
+}
 
 function validateWorkerShape(config, { profile = false } = {}) {
   keys(config, profile ? ["defaults", "tiers", "ladder", "policy", "routing"] :
@@ -240,17 +288,20 @@ function validateWorkerShape(config, { profile = false } = {}) {
       if (!has(config.policy, key)) continue;
       const threads = config.policy[key];
       if (!Array.isArray(threads) || threads.some((id) => typeof id !== "string" || !id.trim())) {
-        throw new Conflict(`policy.${key} must be a list of nonblank T3 thread ID strings; correct it in workers.yml`);
+        const index = Array.isArray(threads) ? threads.findIndex((id) => typeof id !== "string" || !id.trim()) : -1;
+        workerFieldConflict(`policy.${key} must be a list of nonblank T3 thread ID strings; correct it in workers.yml`,
+          index === -1 ? `policy.${key}` : `policy.${key}[${index}]`);
       }
     }
     if (has(config.policy, "manager_model_pairs")) {
       const { manager_model_pairs } = config.policy;
-      if (!Array.isArray(manager_model_pairs)) throw new Conflict("policy.manager_model_pairs must be a list; correct it in workers.yml");
+      if (!Array.isArray(manager_model_pairs)) workerFieldConflict("policy.manager_model_pairs must be a list; correct it in workers.yml", "policy.manager_model_pairs");
       for (const [index, pair] of manager_model_pairs.entries()) {
         const where = `policy.manager_model_pairs[${index}]`;
         keys(pair, ["thread", "model"], where);
         if (![pair.thread, pair.model].every((value) => nonEmptyString(value) && value === value.trim())) {
-          throw new Conflict(`${where} must contain nonblank thread and model IDs without surrounding whitespace`);
+          const field = typeof pair.thread !== "string" || !pair.thread.trim() || pair.thread !== pair.thread.trim() ? "thread" : "model";
+          workerFieldConflict(`${where} must contain nonblank thread and model IDs without surrounding whitespace`, `${where}.${field}`);
         }
       }
     }
@@ -279,37 +330,37 @@ function validateWorkerShape(config, { profile = false } = {}) {
     }
     if (has(config.policy, "schedules")) {
       const { schedules } = config.policy;
-      if (!Array.isArray(schedules)) throw new Conflict("policy.schedules must be a list; correct it in workers.yml");
+      if (!Array.isArray(schedules)) workerFieldConflict("policy.schedules must be a list; correct it in workers.yml", "policy.schedules");
       for (const [index, entry] of schedules.entries()) {
         const where = `policy.schedules[${index}]`;
         keys(entry, ["name", "thread", "schedule", "task_id", "fresh_session", "allow_interval_enable"], where);
         const stringKeys = has(entry, "task_id") ? ["name", "thread", "task_id"] : ["name", "thread"];
         for (const key of stringKeys) {
           if (typeof entry[key] !== "string" || !entry[key].trim()) {
-            throw new Conflict(`${where}.${key} must be a nonblank string; correct it in workers.yml`);
+            workerFieldConflict(`${where}.${key} must be a nonblank string; correct it in workers.yml`, `${where}.${key}`);
           }
         }
         if (has(entry, "fresh_session") && typeof entry.fresh_session !== "boolean") {
-          throw new Conflict(`${where}.fresh_session must be a boolean; correct it in workers.yml`);
+          workerFieldConflict(`${where}.fresh_session must be a boolean; correct it in workers.yml`, `${where}.fresh_session`);
         }
         const { schedule } = entry;
         if (has(entry, "allow_interval_enable") && (typeof entry.allow_interval_enable !== "boolean" ||
             schedule?.type !== "interval" || !has(entry, "task_id"))) {
-          throw new Conflict(`${where}.allow_interval_enable must be a boolean on an existing interval with a task_id`);
+          workerFieldConflict(`${where}.allow_interval_enable must be a boolean on an existing interval with a task_id`, `${where}.allow_interval_enable`);
         }
         if (schedule?.type === "interval") {
           keys(schedule, ["type", "everyMs"], `${where}.schedule`);
           if (!Number.isSafeInteger(schedule.everyMs) || schedule.everyMs < 60000) {
-            throw new Conflict(`${where}.schedule.everyMs must be a safe integer of at least 60000; correct it in workers.yml`);
+            workerFieldConflict(`${where}.schedule.everyMs must be a safe integer of at least 60000; correct it in workers.yml`, `${where}.schedule.everyMs`);
           }
         } else if (schedule?.type === "fixed_time") {
           keys(schedule, ["type", "timeOfDay", "weekdays"], `${where}.schedule`);
           if (typeof schedule.timeOfDay !== "string" || !/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(schedule.timeOfDay)) {
-            throw new Conflict(`${where}.schedule.timeOfDay must be a 24-hour HH:MM string; correct it in workers.yml`);
+            workerFieldConflict(`${where}.schedule.timeOfDay must be a 24-hour HH:MM string; correct it in workers.yml`, `${where}.schedule.timeOfDay`);
           }
           if (has(schedule, "weekdays") && (!Array.isArray(schedule.weekdays) ||
               schedule.weekdays.some((day) => !isInt(day) || day < 0 || day > 6))) {
-            throw new Conflict(`${where}.schedule.weekdays must be a list of integers from 0 to 6; correct it in workers.yml`);
+            workerFieldConflict(`${where}.schedule.weekdays must be a list of integers from 0 to 6; correct it in workers.yml`, `${where}.schedule.weekdays`);
           }
         } else if (schedule?.type === "once") {
           keys(schedule, ["type", "runAt"], `${where}.schedule`);
@@ -318,10 +369,10 @@ function validateWorkerShape(config, { profile = false } = {}) {
           // Date can normalize impossible dates, so check the original day in UTC.
           if (!timestamp || timestamp[0] !== schedule.runAt ||
               new Date(`${timestamp[1]}T00:00:00Z`).getUTCDate() !== Number(timestamp[1].slice(-2))) {
-            throw new Conflict(`${where}.schedule.runAt must be an ISO 8601 timestamp with a timezone; correct it in workers.yml`);
+            workerFieldConflict(`${where}.schedule.runAt must be an ISO 8601 timestamp with a timezone; correct it in workers.yml`, `${where}.schedule.runAt`);
           }
         } else {
-          throw new Conflict(`${where}.schedule.type must be interval, fixed_time, or once; correct it in workers.yml`);
+          workerFieldConflict(`${where}.schedule.type must be interval, fixed_time, or once; correct it in workers.yml`, `${where}.schedule.type`);
         }
       }
     }
@@ -460,17 +511,21 @@ export function resolveWorkerConfig(config) {
 const FRAGMENT_POLICY_KEYS = ["schedules", "manager_threads", "manager_model_pairs"];
 
 function personalWorkerConfig(personal, fragments, load) {
-  const config = present(personal) ? load(personal) : {};
-  if (!fragments.length) return config;
-  const sources = [[personal, config.policy ?? {}], ...fragments.map((file) => [file, load(file, true).policy])];
+  const loadedPersonal = present(personal) ? load(personal) : { config: {}, lines: new Map() };
+  const config = loadedPersonal.config;
+  if (!fragments.length) return { config, sources: [[personal, config.policy ?? {}, loadedPersonal.lines]], files: [[personal, config, loadedPersonal.lines]] };
+  const sources = [[personal, config.policy ?? {}, loadedPersonal.lines], ...fragments.map((file) => {
+    const loaded = load(file, true);
+    return [file, loaded.config.policy, loaded.lines];
+  })];
   config.policy ??= {};
   for (const key of FRAGMENT_POLICY_KEYS) {
     const seen = new Map();
     let combined;
-    for (const [file, policy] of sources) {
+    for (const [file, policy, lines] of sources) {
       if (!has(policy, key)) continue;
       combined ??= [];
-      for (const entry of policy[key]) {
+      for (const [index, entry] of policy[key].entries()) {
         let identities;
         if (key === "schedules") {
           identities = [["thread and name", [entry.thread, entry.name]]];
@@ -483,26 +538,30 @@ function personalWorkerConfig(personal, fragments, load) {
         for (const [kind, value] of identities) {
           const identity = JSON.stringify([kind, value]);
           if (seen.has(identity)) {
-            throw new Conflict(`duplicate policy.${key} ${kind} ${JSON.stringify(value)} in ${file}; already listed in ${seen.get(identity)}`);
+            const field = `policy.${key}[${index}]`;
+            const line = lines.get(field);
+            throw new Conflict(`${file}${line ? `:${line}` : ""}: duplicate policy.${key} ${kind} ${JSON.stringify(value)}; already listed in ${seen.get(identity).file}${seen.get(identity).line ? `:${seen.get(identity).line}` : ""}`);
           }
-          seen.set(identity, file);
+          const field = `policy.${key}[${index}]`;
+          seen.set(identity, { file, line: lines.get(field) });
         }
         combined.push(entry);
       }
     }
     if (combined) config.policy[key] = combined;
   }
-  return config;
+  return { config, sources, files: [[personal, config, loadedPersonal.lines]] };
 }
 
 export function workerBundle(distributed, overlays = [], home = null, { personal, fragments = [] } = {}) {
   const load = (file, fragment = false) => {
-    let config;
+    let parsed;
     try {
-      config = parseWorkersYaml(read(file).toString("utf8"));
+      parsed = parseWorkersYaml(read(file).toString("utf8"));
     } catch (error) {
       throw new Conflict(`invalid YAML in ${file}: ${error.message}; correct the file and rerun the command`);
     }
+    const { config } = parsed;
     if (fragment) {
       try {
         keys(config, ["version", "policy"], "workers fragment");
@@ -510,10 +569,14 @@ export function workerBundle(distributed, overlays = [], home = null, { personal
         validateWorkerShape(config);
       } catch (error) {
         if (!(error instanceof Conflict)) throw error;
-        throw new Conflict(`${file}: ${error.message}`);
+        const line = error.workerPath && parsed.lines.get(error.workerPath);
+        throw new Conflict(`${file}${line ? `:${line}` : ""}: ${error.message}`);
       }
     } else validateWorkerShape(config);
-    if (has(config, "version") && config.version !== 2) throw new Conflict(`${file}: version must be 2; correct the file and rerun the command`);
+    if (has(config, "version") && config.version !== 2) {
+      const line = fragment && parsed.lines.get("version");
+      throw new Conflict(`${file}${line ? `:${line}` : ""}: version must be 2; correct the file and rerun the command`);
+    }
     const profiles = has(config, "profiles") ? config.profiles : {};
     keys(profiles, profiles, "profiles");
     for (const [name, profile] of Object.entries(profiles)) {
@@ -526,11 +589,16 @@ export function workerBundle(distributed, overlays = [], home = null, { personal
         throw new Conflict("policy.chief_pm belongs in the base policy; move it out of the profile in workers.yml");
       }
     }
-    return config;
+    return parsed;
   };
-  let config = load(distributed);
-  if (personal) config = mergeWorkers(config, personalWorkerConfig(personal, fragments, load));
-  for (const overlay of overlays) if (present(overlay)) config = mergeWorkers(config, load(overlay));
+  let config = load(distributed).config;
+  let personalSources = [];
+  if (personal) {
+    const personalLoaded = personalWorkerConfig(personal, fragments, load);
+    config = mergeWorkers(config, personalLoaded.config);
+    personalSources = personalLoaded.files;
+  }
+  for (const overlay of overlays) if (present(overlay)) config = mergeWorkers(config, load(overlay).config);
   if (config.version !== 2) throw new Conflict("workers version must be 2; update workers.yml");
   const base = {};
   for (const key of ["defaults", "tiers", "ladder", "policy", "routing"]) if (has(config, key)) base[key] = config[key];
@@ -557,7 +625,16 @@ export function workerBundle(distributed, overlays = [], home = null, { personal
     }
     resolvedRules.push({ path: resolvePath(rulePath), profile: rule.profile });
   }
-  return { base: resolveWorkerConfig(base), profiles, profile: selected, select: resolvedRules };
+  const warnings = [];
+  for (const [file, source, lines] of personalSources) {
+    const value = source.defaults?.timeout_s;
+    if (value !== undefined && (!isInt(value) || value <= 0) &&
+        isInt(config.defaults?.timeout_s) && config.defaults.timeout_s > 0 && config.defaults.timeout_s !== value) {
+      const line = lines.get("defaults.timeout_s");
+      warnings.push(`${file}${line ? `:${line}` : ""}: defaults.timeout_s was overridden by a later valid value`);
+    }
+  }
+  return Object.defineProperty({ base: resolveWorkerConfig(base), profiles, profile: selected, select: resolvedRules }, "warnings", { value: warnings });
 }
 
 export function effectiveWorkers(bundle, cwd) {
@@ -570,6 +647,10 @@ export function effectiveWorkers(bundle, cwd) {
     }
   }
   return { ...clone(profile ? bundle.profiles[profile] : bundle.base), profile };
+}
+
+function reportWorkerWarnings(bundle) {
+  for (const warning of bundle?.warnings ?? []) console.error(`awb: warning: ${warning}`);
 }
 
 const digest = (data) => crypto.createHash("sha256").update(data).digest("hex");
@@ -1189,6 +1270,7 @@ export class Setup {
   workers(cwd) {
     const bundle = this.workersBundle();
     if (bundle === null) throw new Conflict("missing workers.yml; distribute orchestrate-harnesses first, then rerun awb workers");
+    reportWorkerWarnings(bundle);
     console.log(dumps(effectiveWorkers(bundle, cwd), { indent: 2 }));
   }
 
@@ -2055,6 +2137,7 @@ export class Setup {
       this.checkAgents(state, Object.keys(desired));
       const fragments = present(this.models) ? this.personalWorkerFragments() : [];
       const bundle = this.workersBundle({ fragments });
+      if (bundle) reportWorkerWarnings(bundle);
       const workersBytes = bundle ? serializeWorkers(bundle) : null;
       const currentWorkers = present(this.workersPath) ? read(this.workersPath) : null;
       const workersDrift = this.resolvedWorkersDrift(state, currentWorkers);
@@ -2220,6 +2303,7 @@ export class Setup {
     let bundle;
     try {
       bundle = this.workersBundle();
+      reportWorkerWarnings(bundle);
       if (!workersDrift && bundle && (!currentWorkers || !serializeWorkers(bundle).equals(currentWorkers))) {
         workersStatus = "outdated (run awb install to regenerate)";
       }
