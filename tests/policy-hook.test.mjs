@@ -293,6 +293,7 @@ describe("policy hook", () => {
     "gh run list --commit abc",
     "gh api repos/o/r/actions/runs/123/logs",
     "gh api --method GET repos/o/r",
+    'gh api repos/o/r --header "Accept: application/vnd.github+json" --jq .name 2>&1 | head -5',
   ];
   const githubApiReads = [
     "repos/owner/repo",
@@ -303,6 +304,7 @@ describe("policy hook", () => {
     "repos/o/r --jq .name",
     "repos/o/r --jq=.name",
     "repos/o/r --jq then",
+    'repos/o/r --header "Accept: application/vnd.github+json" --jq .name',
     "repos/o/r -q .name",
     "repos/o/r --template .name",
     "repos/o/r --template=.name",
@@ -400,7 +402,7 @@ describe("policy hook", () => {
   const readOnlyDenial = /Read-only Workers cannot edit files/;
   const shellReads = ["git status --short", "git show HEAD", "git log -1", "cat notes.md", "grep text notes.md", "gh pr view 1"];
   const shellWrites = ["touch notes.md", "git commit -m change", "echo change > notes.md",
-    "rm.exe notes.md", "mv.exe old.md new.md", "cp.exe old.md new.md", "npm.exe install", "gh.exe api repos/o/r"];
+    "rm.exe notes.md", "mv.exe old.md new.md", "cp.exe old.md new.md", "npm.exe install", "gh.exe api -X POST repos/o/r"];
   const goalCommand = `ostrom-goal set lane --statement 'Use ; && | $(literal) as text' --plan '{\n  "goal":"read"\n}'`;
   const compoundGoalCommands = ["ostrom-goal complete lane; pwd", "ostrom-goal complete lane && pwd",
     "ostrom-goal complete lane | cat", "pwd; ostrom-goal complete lane", "ostrom-goal complete lane >out",
@@ -421,8 +423,19 @@ describe("policy hook", () => {
       assert.equal(call("Bash", { command }, "standard"), null, command);
     }
     for (const command of shellReads) assert.equal(call("Bash", { command }, "fast"), null, command);
+    for (const command of ["agent-workbench workers --cwd .",
+      'gh api repos/o/r --header "Accept: application/vnd.github+json" --jq .name',
+      'gh api repos/o/r --header "Accept: application/vnd.github+json" --jq .name 2>&1 | head -5']) {
+      assert.equal(call("Bash", { command }, "fast"), null, command);
+    }
+    for (const command of ['gh api repos/o/r --header "Accept: application/vnd.github+json" --jq .name 2>&1 | head > out.txt',
+      'gh api repos/o/r --header "Accept: application/vnd.github+json" --jq .name -X POST']) {
+      assert.match(call("Bash", { command }, "fast").permissionDecisionReason, readOnlyDenial, command);
+    }
+    for (const command of githubApiReads) {
+      assert.equal(call("Bash", { command }, "fast"), null, command);
+    }
     for (const command of [
-      ...githubApiReads,
       ...rejectedGithubApiCommands,
       "if gh api repos/o/r; then gh api rate_limit; fi",
       "for repo in example; do gh api repos/o/r; done",
@@ -2859,6 +2872,13 @@ describe("policy hook", () => {
         { name: "run_command", args: { CommandLine: "crontab -e" } }, call("preview_open"), call("t3_preview_close")]) {
         assert.equal(antigravity(tool, worker).decision, "deny", tool.name);
       }
+      for (const CommandLine of ["echo 'crontab -e'", "printf '%s\\n' 'systemd-run --on-active=5m'",
+        "cat <<'EOF'\ncrontab -e\nEOF\n"]) {
+        assert.deepEqual(antigravity({ name: "run_command", args: { CommandLine } }, worker), { decision: "allow" }, CommandLine);
+      }
+      for (const CommandLine of ["at 10:00", "systemd-run --on-active=5m true", "systemctl enable example.timer"]) {
+        assert.equal(antigravity({ name: "run_command", args: { CommandLine } }, worker).decision, "deny", CommandLine);
+      }
       assert.deepEqual(antigravity(call("preview_status"), worker), { decision: "allow" });
       assert.deepEqual(antigravity(call("preview_open"), env), { decision: "allow" });
     });
@@ -3606,8 +3626,13 @@ describe("policy hook", () => {
           assert.equal(JSON.parse(fs.readFileSync(stateFile("manager"), "utf8")).count, 1);
         }
       }
+      for (const program of ["awb", "agent-workbench"]) {
+        prompt("manager");
+        assert.equal(bash("manager", `${program} workers --cwd .`), null);
+      }
       for (const command of ["awb update", "awb ops thermal gate -- pwd", "awb ops run-once unregistered-job",
         "awb workers | head", "awb workers && pwd", "awb workers; pwd", "awb version\npwd", "awb version\n",
+        "awb workers --cwd .; pwd",
         "awb workers --help", "awb status -h", "awb workers --json", "awb --home elsewhere lanes",
         "awb --skills-cmd other status", "awb ops thermal now > out.txt", "FOO=bar awb workers", "./awb workers"]) {
         assert.equal(bash("manager", command).permissionDecision, "deny", command);
