@@ -1092,6 +1092,50 @@ describe("workbench setup", () => {
     assert.equal(status().installed_release, release);
   });
 
+  test("human status checks for a newer release and keeps working offline", () => {
+    const f = new Fixture();
+    f.run("install");
+    const release = JSON.parse(fs.readFileSync(path.join(ROOT, "skills/workbench-setup/package.json"), "utf8")).version;
+    const [major, minor, patch] = release.split(".").map(Number);
+    const newerRelease = `${major}.${minor}.${patch + 1}`;
+    const bin = path.join(f.temporary, "mock-bin");
+    fs.mkdirSync(bin);
+    const marker = path.join(f.temporary, "npm-called");
+    const npmPath = `${bin}${path.delimiter}${process.env.PATH}`;
+    writeNodeTool(bin, "npm", `import fs from "node:fs";\nfs.writeFileSync(${JSON.stringify(marker)}, "called");\nprocess.stdout.write(JSON.stringify(${JSON.stringify(newerRelease)}));\n`);
+    const runStatus = (args = []) => spawnSync(process.execPath, [f.script, "--home", f.home, "status", ...args], {
+      encoding: "utf8", env: { ...process.env, PATH: npmPath, XDG_CONFIG_HOME: "" },
+    });
+
+    const human = runStatus();
+    assert.equal(human.status, 0, human.stderr);
+    assert.match(human.stdout, new RegExp(`AWB update available: v${newerRelease.replaceAll(".", "\\.")}; run awb update`));
+    assert.ok(fs.existsSync(marker));
+    fs.unlinkSync(marker);
+
+    const machine = runStatus(["--json"]);
+    assert.equal(machine.status, 0, machine.stderr);
+    assert.deepEqual(Object.keys(JSON.parse(machine.stdout)).sort(), [
+      "agents", "available_release", "available_template_hash", "available_version", "claude", "codex",
+      "codex_hooks", "codex_trust", "hooks", "installed_release", "installed_template_hash", "installed_version",
+      "launcher", "native_settings", "personal_package", "private_bytes", "resolved_workers", "shared",
+      ...(windows ? ["codex_instructions"] : []),
+    ].sort());
+    assert.ok(!fs.existsSync(marker), "JSON status does not make a network lookup");
+
+    writeNodeTool(bin, "npm", "process.exit(1);\n");
+    const offline = runStatus();
+    assert.equal(offline.status, 0, offline.stderr);
+    assert.match(offline.stdout, new RegExp(`AWB version: ${release.replaceAll(".", "\\.")}`));
+
+    writeNodeTool(bin, "npm", `import fs from "node:fs";\nfs.writeFileSync(${JSON.stringify(marker)}, "called");\nprocess.stdout.write(JSON.stringify(${JSON.stringify(newerRelease)}));\n`);
+    const internalSetup = spawnSync(process.execPath, [f.script, "--home", f.home, "install", "--from-setup"], {
+      encoding: "utf8", env: { ...process.env, PATH: npmPath, XDG_CONFIG_HOME: "" },
+    });
+    assert.equal(internalSetup.status, 0, internalSetup.stderr);
+    assert.ok(!fs.existsSync(marker), "internal setup status skips the npm lookup");
+  });
+
   test("template update preserves private positions and bytes", () => {
     const f = new Fixture();
     f.run("install");

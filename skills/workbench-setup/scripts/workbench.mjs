@@ -51,6 +51,44 @@ const CODEX_HOOK_MATCHERS = ["Agent|spawn_agent", "Bash", "mcp__t3_code__delegat
   "^mcp__t3_code_direct__(delegate_task|t3_thread_launch|t3_thread_configure|create_threads|schedule_task)$",
   "^mcp__t3_code_direct__watch_pull_request$", "^exec_command$", "^mcp__t3_code_direct__t3_thread_send$",
   ...(windows ? ["^(PowerShell|powershell)$"] : []), "^mcp__t3_code(?:_direct)?__t3_environment_(?:un)?link$"];
+function semverParts(value) {
+  const match = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/.exec(value);
+  return match && [Number(match[1]), Number(match[2]), Number(match[3]), match[4]?.split(".") ?? null];
+}
+
+function compareReleases(left, right) {
+  const a = semverParts(left);
+  const b = semverParts(right);
+  if (!a || !b) return null;
+  for (let index = 0; index < 3; index += 1) if (a[index] !== b[index]) return a[index] > b[index] ? 1 : -1;
+  if (a[3] === null || b[3] === null) return a[3] === b[3] ? 0 : a[3] === null ? 1 : -1;
+  for (let index = 0; index < Math.max(a[3].length, b[3].length); index += 1) {
+    if (a[3][index] === undefined || b[3][index] === undefined) return a[3][index] === b[3][index] ? 0 : a[3][index] === undefined ? -1 : 1;
+    const leftNumeric = /^\d+$/.test(a[3][index]);
+    const rightNumeric = /^\d+$/.test(b[3][index]);
+    if (leftNumeric && rightNumeric) {
+      const diff = Number(a[3][index]) - Number(b[3][index]);
+      if (diff) return diff > 0 ? 1 : -1;
+    } else if (leftNumeric !== rightNumeric) return leftNumeric ? -1 : 1;
+    else if (a[3][index] !== b[3][index]) return a[3][index] > b[3][index] ? 1 : -1;
+  }
+  return 0;
+}
+
+function latestPublishedRelease() {
+  const command = whichAll("npm")[0] ?? "npm";
+  const args = ["view", "@onsager/awb", "version", "--json"];
+  const [executable, parameters] = command === "npm" ? npmInvocation(command, args) : [command, args];
+  const result = runFixedCommand(executable, parameters, { encoding: "utf8", timeout: 2000, windowsHide: true });
+  if (result.error || result.status !== 0) return null;
+  try {
+    const value = JSON.parse(result.stdout);
+    return typeof value === "string" && semverParts(value) ? value : null;
+  } catch {
+    return null;
+  }
+}
+
 const CODEX_POLICY_EVENTS = ["PreToolUse", "Stop", "UserPromptSubmit"];
 // Existing ownership records have no event field: a matcher identifies PreToolUse, otherwise Stop.
 const codexPolicyEvent = (entry) => entry.event ?? (has(entry, "matcher") ? "PreToolUse" : "Stop");
@@ -2170,7 +2208,7 @@ export class Setup {
     return command;
   }
 
-  status({ json = false, verbose = false } = {}) {
+  status({ json = false, verbose = false, internalSetup = false } = {}) {
     const [state, , private_] = this.preflight({ status: true, config: false });
     if (!state) throw new Conflict(NOT_INSTALLED);
     const template = read(this.template);
@@ -2203,6 +2241,7 @@ export class Setup {
     let codexLists = { PreToolUse: [], Stop: [] };
     try { [codexOwned, codexHookStatus, codexLists] = this.codexHookPlans(state, new Map(), { status: true }); }
     catch (error) { codexHookStatus = { error: error.message }; }
+    const latestRelease = json || internalSetup ? null : latestPublishedRelease();
     const report = {
       installed_version: state.version, available_version: VERSION,
       installed_release: state.release ?? null, available_release: RELEASE,
@@ -2300,6 +2339,9 @@ export class Setup {
       const okCount = rows.filter((row) => row.state === "ok").length;
       const platform = process.platform === "darwin" ? "macOS" : process.platform === "win32" ? "Windows" : process.platform;
       console.log(`AWB version: ${RELEASE}`);
+      if (latestRelease && compareReleases(latestRelease, RELEASE) > 0) {
+        console.log(`AWB update available: v${latestRelease}; run awb update`);
+      }
       console.log(`Hostname: ${os.hostname()}`);
       console.log(`OS: ${platform}`);
       console.log(`Codex home: ${path.dirname(this.codexSettings)}`);
@@ -2763,7 +2805,7 @@ export function main(argv = process.argv.slice(2)) {
     else if (args.command === "install") {
       setup.install({ skipWorkspace: args.workspace, fromSetup: args.fromSetup });
       if (args.fromSetup) {
-        const report = setup.status();
+        const report = setup.status({ internalSetup: true });
         if (Object.values(report.codex_trust).some((status) => status === "untrusted")) setup.trust();
       }
     }
