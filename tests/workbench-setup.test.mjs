@@ -2503,6 +2503,92 @@ process.stdout.write(${JSON.stringify(stdout)});
     assert.deepEqual(f.stateJson().codex_trust, []);
   });
 
+  test("update retires exact old trust tables, preserves hook order, and retains the install lock", () => {
+    const f = new Fixture();
+    f.installOrchestration();
+    f.run("install");
+    const trustSetup = new Setup(f.home);
+    trustSetup.confirmCodexTrust = () => true;
+    quiet(() => trustSetup.trust());
+    f.nativeLock();
+    const config = f.codexHooksPath;
+    const lock = path.join(f.state, "lock.d");
+    const observed = path.join(f.home, "lock-observed");
+    const command = f.fakeCommand(`import fs from "node:fs";
+` +
+      `const hooks = JSON.parse(fs.readFileSync(${JSON.stringify(config)}, "utf8"));
+` +
+      `hooks.hooks.PreToolUse.unshift({ matcher: "Foreign", hooks: [{ type: "command", command: "foreign" }] });
+` +
+      `fs.writeFileSync(${JSON.stringify(config)}, JSON.stringify(hooks));
+` +
+      `fs.writeFileSync(${JSON.stringify(observed)}, String(fs.existsSync(${JSON.stringify(lock)})));
+`);
+    f.run("update", ["--skills-cmd", command]);
+    assert.equal(fs.readFileSync(observed, "utf8"), "true");
+    assert.equal(f.stateJson().codex_trust.length, 0);
+    assert.deepEqual(f.json(f.codexHooksPath).hooks.PreToolUse[0], {
+      matcher: "Foreign", hooks: [{ type: "command", command: "foreign" }],
+    });
+    assert.doesNotMatch(fs.readFileSync(path.join(f.home, ".codex/config.toml"), "utf8"), /hooks\.state/);
+  });
+
+  test("trust recovers state left behind after the TOML ownership write", () => {
+    const f = new Fixture();
+    f.installOrchestration();
+    f.run("install");
+    const setup = new Setup(f.home);
+    setup.confirmCodexTrust = () => true;
+    quiet(() => setup.trust());
+    const config = path.join(f.home, ".codex/config.toml");
+    const current = fs.readFileSync(config, "utf8");
+    const entry = f.stateJson().codex_trust[0];
+    const table = entry.text.slice(entry.text.indexOf("[hooks.state."));
+    assert.ok(current.includes(table));
+    fs.writeFileSync(config, current.replace(table, ""));
+    const recovered = new Setup(f.home);
+    recovered.confirmCodexTrust = () => false;
+    quiet(() => recovered.trust());
+    assert.equal(f.stateJson().codex_trust.length, 0);
+    assert.doesNotMatch(fs.readFileSync(config, "utf8"), /hooks\.state/);
+  });
+
+  test("trust keeps an external config edit observed after staging", () => {
+    const f = new Fixture();
+    f.installOrchestration();
+    f.run("install");
+    const setup = new Setup(f.home);
+    setup.confirmCodexTrust = () => true;
+    const config = path.join(f.home, ".codex/config.toml");
+    const external = Buffer.from('model = "external edit"\n');
+    const originalOpen = fs.openSync;
+    const originalFsync = fs.fsyncSync;
+    const stagedDescriptors = new Set();
+    let edited = false;
+    fs.openSync = (...args) => {
+      const descriptor = originalOpen(...args);
+      const target = args[0];
+      if (typeof target === "string" && path.dirname(target) === path.dirname(config) &&
+          path.basename(target).startsWith(".agent-workbench-")) stagedDescriptors.add(descriptor);
+      return descriptor;
+    };
+    fs.fsyncSync = (descriptor) => {
+      originalFsync(descriptor);
+      if (edited || !stagedDescriptors.has(descriptor)) return;
+      fs.writeFileSync(config, external);
+      edited = true;
+    };
+    try {
+      assert.throws(() => quiet(() => setup.trust()), /config.toml changed during setup/);
+    } finally {
+      fs.openSync = originalOpen;
+      fs.fsyncSync = originalFsync;
+    }
+    assert.ok(edited);
+    assert.deepEqual(fs.readFileSync(config), external);
+    assert.equal(f.stateJson().codex_trust.length, 0);
+  });
+
   test("codex trust is skipped without a terminal and reported untrusted", () => {
     const f = new Fixture();
     f.installOrchestration();
