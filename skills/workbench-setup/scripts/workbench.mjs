@@ -20,7 +20,7 @@ if (nodeMajor < 22 || (nodeMajor === 22 && nodeMinor < 20)) {
   console.error(`awb: Node 22.20 or newer is required (found ${process.versions.node}).`);
   process.exit(1);
 }
-const { isScalar, LineCounter, parseDocument, visit } = await import("../vendor/yaml/index.js");
+const { isScalar, LineCounter, YAMLParseError, parseDocument, visit } = await import("../vendor/yaml/index.js");
 const { parse: parseToml } = await import("../vendor/smol-toml/index.js");
 
 export const VERSION = "1";
@@ -117,7 +117,11 @@ function workerSourceLines(document, lineCounter) {
       if (node.items.every((item) => item && "key" in item && "value" in item)) {
         for (const pair of node.items) {
           const key = isScalar(pair.key) ? pair.key.value : undefined;
-          if (typeof key === "string") walk(pair.value, field ? `${field}.${key}` : key);
+          if (typeof key === "string") {
+            const child = field ? `${field}.${key}` : key;
+            mark(pair.key, child);
+            walk(pair.value, child);
+          }
         }
       } else {
         node.items.forEach((item, index) => walk(item, `${field}[${index}]`));
@@ -133,20 +137,17 @@ function parseWorkersYaml(text) {
   const document = parseDocument(text, { version: "1.1", uniqueKeys: false, intAsBigInt: true, lineCounter });
   if (document.errors.length) {
     const error = document.errors[0];
-    const position = error.pos?.[0];
-    if (Number.isInteger(position)) {
-      const { line, col } = lineCounter.linePos(position);
-      error.message = `line ${line}, column ${col}: ${error.message}`;
-    }
     throw error;
   }
   visit(document, {
     Pair(_, pair) {
       if (isScalar(pair.key) && typeof pair.key.value !== "string") {
-        throw new Error(`mapping keys must be strings: ${pair.key.value}`);
+        const { line, col } = lineCounter.linePos(pair.key.range[0]);
+        throw new Conflict(`line ${line}, column ${col}: mapping keys must be strings: ${pair.key.value}`);
       }
       if (isScalar(pair.key) && INTEGER_KEYS.has(pair.key.value) && isScalar(pair.value) && typeof pair.value.value === "number") {
-        throw new Error(`${pair.key.value} must be an integer`);
+        const { line, col } = lineCounter.linePos(pair.value.range[0]);
+        throw new Conflict(`line ${line}, column ${col}: ${pair.key.value} must be an integer`);
       }
     },
   });
@@ -555,10 +556,13 @@ function personalWorkerConfig(personal, fragments, load) {
 
 export function workerBundle(distributed, overlays = [], home = null, { personal, fragments = [] } = {}) {
   const load = (file, fragment = false) => {
+    const text = read(file).toString("utf8");
     let parsed;
     try {
-      parsed = parseWorkersYaml(read(file).toString("utf8"));
+      parsed = parseWorkersYaml(text);
     } catch (error) {
+      if (error instanceof Conflict) throw new Conflict(`${file}: ${error.message}`);
+      if (!(error instanceof YAMLParseError)) throw error;
       throw new Conflict(`invalid YAML in ${file}: ${error.message}; correct the file and rerun the command`);
     }
     const { config } = parsed;
@@ -569,7 +573,7 @@ export function workerBundle(distributed, overlays = [], home = null, { personal
         validateWorkerShape(config);
       } catch (error) {
         if (!(error instanceof Conflict)) throw error;
-        const line = error.workerPath && parsed.lines.get(error.workerPath);
+        const line = error.workerPath !== undefined ? parsed.lines.get(error.workerPath) : undefined;
         throw new Conflict(`${file}${line ? `:${line}` : ""}: ${error.message}`);
       }
     } else validateWorkerShape(config);
