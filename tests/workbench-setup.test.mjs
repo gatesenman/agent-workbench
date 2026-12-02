@@ -575,7 +575,16 @@ describe("workbench setup", () => {
     assert.equal(JSON.parse(result.stdout).private_bytes, 0);
     const readable = runLauncher(f.launcher, ["status"], { encoding: "utf8", env });
     assert.equal(readable.status, 0, readable.stderr);
-    assert.match(readable.stdout, /^ok  setup: applied$/m);
+    assert.match(readable.stdout, /^AWB version: /m);
+    assert.match(readable.stdout, /^Hostname: /m);
+    assert.match(readable.stdout, /^OS: /m);
+    assert.match(readable.stdout, /^Codex home: /m);
+    assert.match(readable.stdout, /^Claude home: /m);
+    assert.match(readable.stdout, /^\d+ ok$/m);
+    assert.doesNotMatch(readable.stdout, /^ok  /m);
+    const verbose = runLauncher(f.launcher, ["status", "--verbose"], { encoding: "utf8", env });
+    assert.equal(verbose.status, 0, verbose.stderr);
+    assert.match(verbose.stdout, /^ok  Setup: v.+ is current$/m);
     assert.deepEqual(JSON.parse(result.stdout).personal_package, { present: false, applied_files: [] });
     assert.match(read(f.launcher).toString(), windows ? /^@echo off\r\n/ : /^#!\/bin\/sh\n/);
     if (!windows) {
@@ -1483,7 +1492,7 @@ describe("workbench setup", () => {
         encoding: "utf8", env: { ...process.env, XDG_CONFIG_HOME: "" },
       });
       assert.equal(readable.status, 0, readable.stdout + readable.stderr);
-      assert.match(readable.stdout, /^conflict  resolved Worker configuration: outdated .*awb install/m);
+      assert.match(readable.stdout, /^action needed  Resolved Worker configuration: outdated .*awb install/m);
       f.run("install");
       assert.equal(status(), "applied");
     }
@@ -2293,7 +2302,10 @@ process.stdout.write(${JSON.stringify(stdout)});
     assert.equal(f.stateJson().codex_trust.length, CODEX_LABELS.length);
     assert.deepEqual(JSON.parse(f.run("status").stdout).codex_trust, codexStatuses("trusted"));
     const readable = spawnSync(process.execPath, [f.script, "--home", f.home, "status"], { encoding: "utf8" });
-    assert.ok(readable.stdout.split("\n").includes(`ok  Codex hook trust: ${CODEX_LABELS.length}/${CODEX_LABELS.length} trusted`));
+    assert.match(readable.stdout, /^\d+ ok$/m);
+    assert.ok(!readable.stdout.includes("Codex hook trust:"));
+    const verbose = spawnSync(process.execPath, [f.script, "--home", f.home, "status", "--verbose"], { encoding: "utf8" });
+    assert.ok(verbose.stdout.split("\n").includes(`ok  Codex hook trust: ${CODEX_LABELS.length}/${CODEX_LABELS.length} trusted`));
     // A second install neither prompts nor changes anything.
     const before = f.snapshot();
     const second = new Setup(f.home);
@@ -2364,7 +2376,7 @@ process.stdout.write(${JSON.stringify(stdout)});
     assert.deepEqual(JSON.parse(f.run("status").stdout).codex_trust, codexStatuses("untrusted"));
     const readable = spawnSync(process.execPath, [f.script, "--home", f.home, "status"], { encoding: "utf8" });
     const trustLines = readable.stdout.split("\n").filter((line) => line.includes("Codex hook trust:"));
-    assert.deepEqual(trustLines, [`missing  Codex hook trust: ${CODEX_LABELS.length}/${CODEX_LABELS.length} untrusted; run awb trust (or /hooks in Codex)`]);
+    assert.deepEqual(trustLines, [`action needed  Codex hook trust: ${CODEX_LABELS.length} hooks are untrusted; run awb trust or review with /hooks in Codex`]);
   });
 
   test("fresh home gets Claude compaction settings during the first install", () => {
@@ -2752,7 +2764,7 @@ profile: selected
           encoding: "utf8", env: { ...process.env, XDG_CONFIG_HOME: "" },
         });
         assert.equal(textStatus.status, 0, textStatus.stdout + textStatus.stderr);
-        assert.ok(textStatus.stdout.includes(`resolved Worker configuration: ${expected}`));
+        assert.ok(textStatus.stdout.includes(`Resolved Worker configuration: ${expected}`));
         assert.deepEqual(f.snapshot(), beforeStatus);
 
         const result = f.run(command, args);
