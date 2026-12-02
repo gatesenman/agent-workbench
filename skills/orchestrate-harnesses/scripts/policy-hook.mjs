@@ -1794,6 +1794,12 @@ function workbenchSubcommandIndex(args, booleanOptions = WORKBENCH_GLOBAL_BOOLEA
   return index;
 }
 
+function isWorkbenchWorkers(argv, start = 0) {
+  if (!["awb", "agent-workbench"].includes(executableName(argv[start]))) return false;
+  const args = argv.slice(start + 1);
+  return args[workbenchSubcommandIndex(args, WORKBENCH_WORKERS_BOOLEAN_OPTIONS)] === "workers";
+}
+
 function hasEscalationSend(args) {
   let index = workbenchSubcommandIndex(args);
   if (args[index++] !== "escalate") return false;
@@ -1819,6 +1825,15 @@ function isReadOnlyWorkbenchCommand(command, nativeWindows) {
 // the shell must not be able to run another command or change its redirections.
 const POSIX_LITERAL_SHELL_WORD = String.raw`(?:[^ \t\r\n'"\\$\x60<>;&|()*?\[\]{}#!~]|\\[^\r\n]|'[^']*'|"(?:[^"\\$\x60]|\\[^\r\n])*")`;
 const POSIX_LITERAL_COMMAND = new RegExp(String.raw`^[ \t]*${POSIX_LITERAL_SHELL_WORD}+(?:[ \t]+${POSIX_LITERAL_SHELL_WORD}+)*[ \t]*(?![\s\S])`);
+
+function mentionsWorkbenchWorkers(command) {
+  // Screen visible words even when shell syntax makes their argv positions unclear.
+  const folded = command.replace(/\\\r?\n|['"\\]/g, "");
+  const alias = /\b(?:awb|agent-workbench)\b/i;
+  const workers = /\bworkers\b/;
+  return (alias.test(command) || alias.test(folded)) && (workers.test(command) || workers.test(folded));
+}
+
 const STANDALONE_SHELL_WORD = `(?:${POSIX_LITERAL_SHELL_WORD}|~)`;
 const STANDALONE_SHELL = new RegExp(String.raw`^[ \t]*([a-z-]+)(?:[ \t]+${STANDALONE_SHELL_WORD}+)*[ \t]*(?![\s\S])`);
 const ESCALATION_READ = new RegExp(String.raw`^[ \t]*(?:awb|agent-workbench)[ \t]+escalate(?:[ \t]+${STANDALONE_SHELL_WORD}+)*[ \t]*(?![\s\S])`);
@@ -1833,6 +1848,7 @@ const WINDOWS_ESCALATION_READ = new RegExp(String.raw`^[ \t]*(?:awb|agent-workbe
 const WINDOWS_READS = new Set([...LOCAL_READS, "get-content", "get-childitem", "get-location"]);
 
 function classifyBashWrite(command, allowMemoryRedirect = false) {
+  let workersCandidate = mentionsWorkbenchWorkers(command);
   let commands;
   try {
     if (hasOutputRedirect(shlex(command, true, true), allowMemoryRedirect)) return "write";
@@ -1840,18 +1856,14 @@ function classifyBashWrite(command, allowMemoryRedirect = false) {
   } catch {
     return "write"; // A parse failure cannot establish that the command is read-only.
   }
-  let workersRead = false;
   for (const words of commands) {
     const statement = commandWords(afterCdPrefix(words));
     const [argv] = gitCommand(statement);
     if (argv && MUTATING_GIT.has(argv[0])) return "write";
     const [executable, operation, ...args] = statement;
     const program = executableName(executable);
-    if (program === "awb" || program === "agent-workbench") {
-      const workbenchArgs = statement.slice(1);
-      if (hasEscalationSend(workbenchArgs)) return "write";
-      workersRead ||= workbenchArgs[workbenchSubcommandIndex(workbenchArgs, WORKBENCH_WORKERS_BOOLEAN_OPTIONS)] === "workers";
-    }
+    if (["awb", "agent-workbench"].includes(program) && hasEscalationSend(statement.slice(1))) return "write";
+    workersCandidate ||= isWorkbenchWorkers(statement);
     if (["tee", "rm", "mv", "cp", "mkdir", "touch", "chmod"].includes(program) ||
         program === "ostrom-goal" ||
         (program === "sed" && words.some((word) => word === "-i" || word.startsWith("-i"))) ||
@@ -1860,7 +1872,14 @@ function classifyBashWrite(command, allowMemoryRedirect = false) {
         (program === "gh" && (operation === "api" || (operation === "run" && args[0] === "download"))) ||
         (program === "ssh" && words.length > 2)) return "write";
   }
-  return workersRead && !POSIX_LITERAL_COMMAND.test(command) ? "nonliteral-workers" : null;
+  if (!workersCandidate) return null;
+  if (!POSIX_LITERAL_COMMAND.test(command)) return "nonliteral-workers";
+  const argv = shlex(command, true);
+  if (isWorkbenchWorkers(argv)) return null;
+  // A literal argument can still name an invocation passed to another command.
+  if (argv.some((_, index) => index > 0 && isWorkbenchWorkers(argv, index)) ||
+      mentionsWorkbenchWorkers(literalShellBody(argv) ?? "")) return "nonliteral-workers";
+  return null;
 }
 
 const OSTROM_GLOBAL_VALUE_FLAGS = new Set(["--db", "--socket"]);

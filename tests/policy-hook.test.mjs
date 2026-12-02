@@ -465,17 +465,42 @@ describe("policy hook", () => {
         assert.equal(call(`${program} workers${args}`), null, `${program}${args}`);
       }
       assert.equal(call(`${program} --cwd . workers`), null);
+      assert.equal(call(`'./${program}' --cwd . 'workers'`), null);
       assert.match(call(`${program} --cwd . workers; pwd`).permissionDecisionReason, literalDenial);
       for (const [label, args, reason = literalDenial] of cases) {
-        const result = call(`${program} workers ${args}`);
+        const command = `${program} workers ${args}`;
+        for (const input of [command, `\r\n${command}\r\n`]) {
+          const result = call(input);
+          assert.equal(result?.permissionDecision, "deny", `${program}: ${label}`);
+          assert.match(result.permissionDecisionReason, reason, `${program}: ${label}`);
+        }
+      }
+      const invocation = `${program} workers`;
+      const ambiguous = [
+        ["leading redirect", `< ${mockWrite} ${invocation}`],
+        ["attached redirect", `${program}<${mockWrite} workers`],
+        ["intervening redirect", `${program} < ${mockWrite} workers`],
+        ["quoted subcommand fragments", `${program} < ${mockWrite} w'or'kers`],
+        ["expansion before subcommand", `${program} "$MOCK_PREFIX" workers`],
+        ["expansion attached to subcommand", `${invocation}"$MOCK_SUFFIX"`],
+        ["compound prefix", `{ ${invocation}; ${mockWrite}; }`],
+        ["literal command prefix", `command ${invocation}`],
+        ["literal assignment prefix", `MOCK_FLAG=example ${invocation}`],
+        ["literal shell body", `sh -c '${invocation}'`],
+        ["trailing CR", `${invocation}\r`],
+        ["trailing LF", `${invocation}\n`],
+      ];
+      for (const [label, command] of ambiguous) {
+        const result = call(command);
         assert.equal(result?.permissionDecision, "deny", `${program}: ${label}`);
-        assert.match(result.permissionDecisionReason, reason, `${program}: ${label}`);
+        assert.match(result.permissionDecisionReason, literalDenial, `${program}: ${label}`);
       }
     }
     assert.match(call("awb workers --cwd $(pwd)").permissionDecisionReason, literalDenial);
     assert.equal(call("awb workers --cwd .; pwd", "haiku"), null);
     assert.equal(browserCall("manager-session", "Bash", { command: "awb workers --cwd .; pwd" }), null);
     assert.equal(call("pwd; cat notes.md"), null);
+    assert.equal(call("rg 'awb workers' notes.md"), null);
   });
 
   test("PowerShell fails closed for unapproved Managers and read-only Workers", () => {
@@ -2800,6 +2825,7 @@ describe("policy hook", () => {
       for (const command of shellReads) assert.deepEqual(workerCall(child, shell(command)), { decision: "allow" }, command);
       assert.deepEqual(workerCall(child, shell("awb workers --cwd .")), { decision: "allow" });
       assert.match(workerCall(child, shell("awb workers --cwd .; mock-write-intent")).reason, /single literal command/);
+      assert.match(workerCall(child, shell("< mock-write-intent agent-workbench workers")).reason, /single literal command/);
       assert.deepEqual(workerCall(writer, shell(shellWrites[0])), { decision: "allow" });
     });
 
@@ -3356,6 +3382,7 @@ describe("policy hook", () => {
         if (!windows || name === "Bash") {
           assert.equal(shell("awb workers --cwd ."), null);
           assert.match(shell("awb workers --cwd .; mock-write-intent")?.permissionDecisionReason, /single literal command/);
+          assert.match(shell("awb workers\"$MOCK_SUFFIX\"\r\n")?.permissionDecisionReason, /single literal command/);
           for (const prefix of ["--home .", "--home=.", "--skills-cmd tool", "--skills-cmd=tool",
             "--cwd 'some dir'", "--cwd='some dir'", "--json", "--antigravity", "--home=. --cwd . --json"]) {
             const command = `awb ${prefix} ${args} --send`;

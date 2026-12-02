@@ -113,7 +113,9 @@ The Antigravity workspace matcher uses an explicit list, and write tools omitted
 
 The shell classifier recognizes patterns such as output redirection, mutating Git commands, and common file operations. It does not analyze arbitrary scripts (such as `python -c`) or recognize every CLI mutation (such as `dd`, `install`, and `ln` without a shell output redirection). Writes through tools outside the hook's coverage remain possible. Use native permissions and isolation for a security boundary.
 
-When a read-only Worker uses a POSIX shell, the hook requires a recognized `awb workers` or `agent-workbench workers` call to be a single literal command. Pass a literal path for `--cwd`. Quote paths that contain spaces or shell punctuation. The CLI still handles extra literal arguments. It accepts `--json` and reports a usage error for an unexpected positional argument.
+When the hook identifies a read-only Worker using a POSIX shell, run `awb workers` or `agent-workbench workers` directly as a single literal command. Pass a literal path for `--cwd` and quote paths that contain spaces or shell punctuation. The CLI still accepts `--json` and reports a usage error for an unexpected positional argument.
+
+The hook treats visible Workbench and `workers` words in nonliteral shell text as a possible invocation, even when they appear as data. It also rejects invocation-shaped arguments to another command and visible candidates in recognized shell command strings. This check covers Antigravity `run_command` and POSIX Codex shell calls. It also applies if a Claude read-only tier sends a Bash event to the hook.
 
 ### Manager models for T3 thread creation
 
