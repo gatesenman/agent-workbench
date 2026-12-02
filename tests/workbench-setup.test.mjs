@@ -2510,6 +2510,9 @@ process.stdout.write(${JSON.stringify(stdout)});
     const trustSetup = new Setup(f.home);
     trustSetup.confirmCodexTrust = () => true;
     quiet(() => trustSetup.trust());
+    const beforeTrust = f.stateJson().codex_trust;
+    const moved = beforeTrust.filter(({ key }) => key.includes(":pre_tool_use:"));
+    const unaffected = beforeTrust.filter(({ key }) => key.includes(":stop:") || key.includes(":user_prompt_submit:"));
     f.nativeLock();
     const config = f.codexHooksPath;
     const lock = path.join(f.state, "lock.d");
@@ -2520,20 +2523,36 @@ process.stdout.write(${JSON.stringify(stdout)});
 ` +
       `hooks.hooks.PreToolUse.unshift({ matcher: "Foreign", hooks: [{ type: "command", command: "foreign" }] });
 ` +
+      `hooks.hooks.PreToolUse[1].hooks[0].command = "edited hook";
+` +
       `fs.writeFileSync(${JSON.stringify(config)}, JSON.stringify(hooks));
 ` +
       `fs.writeFileSync(${JSON.stringify(observed)}, String(fs.existsSync(${JSON.stringify(lock)})));
 `);
     f.run("update", ["--skills-cmd", command]);
     assert.equal(fs.readFileSync(observed, "utf8"), "true");
-    assert.equal(f.stateJson().codex_trust.length, 0);
+    const afterTrust = f.stateJson().codex_trust;
+    assert.deepEqual(afterTrust.map(({ key }) => key).sort(), unaffected.map(({ key }) => key).sort());
     assert.deepEqual(f.json(f.codexHooksPath).hooks.PreToolUse[0], {
       matcher: "Foreign", hooks: [{ type: "command", command: "foreign" }],
     });
-    assert.doesNotMatch(fs.readFileSync(path.join(f.home, ".codex/config.toml"), "utf8"), /hooks\.state/);
+    assert.equal(f.json(f.codexHooksPath).hooks.PreToolUse[1].hooks[0].command, "edited hook");
+    const toml = fs.readFileSync(path.join(f.home, ".codex/config.toml"), "utf8");
+    for (const entry of moved) assert.equal(toml.includes(entry.text), false, entry.key);
+    for (const entry of unaffected) assert.equal(toml.includes(entry.text), true, entry.key);
   });
 
-  test("trust recovers state left behind after the TOML ownership write", () => {
+  test("update does not auto-prompt unchanged declined hooks", () => {
+    const f = new Fixture();
+    f.installOrchestration();
+    f.run("install");
+    f.nativeLock();
+    const update = f.run("update", ["--skills-cmd", f.fakeCommand("process.exit(0);\n")]);
+    assert.doesNotMatch(update.stdout, /Trust awb's Codex hooks now\?/);
+    assert.deepEqual(f.stateJson().codex_trust, []);
+  });
+
+  test("update recovers state left behind after an owned TOML table was removed", () => {
     const f = new Fixture();
     f.installOrchestration();
     f.run("install");
@@ -2542,15 +2561,17 @@ process.stdout.write(${JSON.stringify(stdout)});
     quiet(() => setup.trust());
     const config = path.join(f.home, ".codex/config.toml");
     const current = fs.readFileSync(config, "utf8");
-    const entry = f.stateJson().codex_trust[0];
-    const table = entry.text.slice(entry.text.indexOf("[hooks.state."));
-    assert.ok(current.includes(table));
-    fs.writeFileSync(config, current.replace(table, ""));
-    const recovered = new Setup(f.home);
-    recovered.confirmCodexTrust = () => false;
-    quiet(() => recovered.trust());
-    assert.equal(f.stateJson().codex_trust.length, 0);
-    assert.doesNotMatch(fs.readFileSync(config, "utf8"), /hooks\.state/);
+    const beforeTrust = f.stateJson().codex_trust;
+    const missing = beforeTrust.find(({ key }) => key.includes(":pre_tool_use:"));
+    const neighbors = beforeTrust.filter(({ key }) => key !== missing.key);
+    assert.ok(current.includes(missing.text));
+    fs.writeFileSync(config, current.replace(missing.text, ""));
+    f.nativeLock();
+    f.run("update", ["--skills-cmd", f.fakeCommand("process.exit(0);\n")]);
+    assert.deepEqual(f.stateJson().codex_trust, neighbors);
+    const recovered = fs.readFileSync(config, "utf8");
+    assert.equal(recovered.includes(missing.text), false);
+    for (const entry of neighbors) assert.equal(recovered.includes(entry.text), true, entry.key);
   });
 
   test("trust keeps an external config edit observed after staging", () => {
@@ -2587,6 +2608,23 @@ process.stdout.write(${JSON.stringify(stdout)});
     assert.ok(edited);
     assert.deepEqual(fs.readFileSync(config), external);
     assert.equal(f.stateJson().codex_trust.length, 0);
+  });
+
+  test("trust discards consent if an owned hook changes while the prompt is answered", () => {
+    const f = new Fixture();
+    f.installOrchestration();
+    f.run("install");
+    const setup = new Setup(f.home);
+    setup.confirmCodexTrust = () => {
+      const hooks = f.json(f.codexHooksPath);
+      hooks.hooks.PreToolUse[0].hooks[0].command = "changed while prompting";
+      f.write(f.codexHooksPath, JSON.stringify(hooks));
+      return true;
+    };
+    quiet(() => setup.trust());
+    assert.equal(f.stateJson().codex_trust.length, 0);
+    assert.ok(!exists(path.join(f.home, ".codex/config.toml")) ||
+      !fs.readFileSync(path.join(f.home, ".codex/config.toml"), "utf8").includes("hooks.state"));
   });
 
   test("codex trust is skipped without a terminal and reported untrusted", () => {

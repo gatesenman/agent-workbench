@@ -972,11 +972,38 @@ function atomic(target, data, mode = 0o600, publish = null) {
   return true;
 }
 
-function replaceIfUnchanged(target, expected, temporary) {
-  if (!read(target).equals(expected)) {
-    throw new Conflict("Codex config.toml changed during setup; retain the edited file and rerun awb install or review trust with /hooks");
+function atomicIfUnchanged(target, data, mode, expected) {
+  if (expected[0] === "link") {
+    throw new Conflict("Codex config.toml is a symbolic link; resolve its path before updating trust");
   }
-  fs.renameSync(temporary, target);
+  return atomic(target, data, mode, (temporary, destination) => {
+    if (!unchangedSnapshot(destination, expected)) {
+      throw new Conflict("Codex config.toml changed during setup; retain the edited file and rerun awb install or review trust with /hooks");
+    }
+    fs.renameSync(temporary, destination);
+  });
+}
+
+function lockHandoffOwner(lock) {
+  try {
+    const pid = Number(fs.readFileSync(path.join(lock, "handoff-owner"), "utf8"));
+    return pid > 0 && pidAlive(pid);
+  } catch {
+    return false;
+  }
+}
+
+function lockStale(lock) {
+  if (lockHandoffOwner(lock)) return false;
+  let pid = NaN;
+  try {
+    pid = Number(fs.readFileSync(path.join(lock, "pid"), "utf8"));
+  } catch {}
+  try {
+    return pid ? !pidAlive(pid) : Date.now() - fs.statSync(lock).mtimeMs > 10000;
+  } catch {
+    return false;
+  }
 }
 
 function atomicLink(target, destination) {
@@ -1052,18 +1079,6 @@ const pidAlive = (pid) => {
 
 // A lock is stale when its owner pid is dead. A lock without a readable pid is only stale once its
 // creator has had time to write one.
-function lockStale(lock) {
-  let pid = NaN;
-  try {
-    pid = Number(fs.readFileSync(path.join(lock, "pid"), "utf8"));
-  } catch {}
-  try {
-    return pid ? !pidAlive(pid) : Date.now() - fs.statSync(lock).mtimeMs > 10000;
-  } catch {
-    return false;
-  }
-}
-
 const uniqueName = (lock, label) => `${lock}.${label}-${process.pid}-${crypto.randomBytes(4).toString("hex")}`;
 
 // Move a stale lock aside before deleting it, then re-check what was moved: another process may
@@ -1688,48 +1703,76 @@ export class Setup {
     if (!tty.isatty(0) || !tty.isatty(1) || !tty.isatty(2)) return false;
     process.stdout.write("Trust awb's Codex hooks now? [y/N] ");
     const buffer = Buffer.alloc(256);
-    let answer = "";
+    let length = 0;
+    let complete = false;
+    while (length < buffer.length) {
+      try {
+        if (fs.readSync(0, buffer, length, 1, null) !== 1) break;
+      } catch { break; }
+      if (buffer[length] === 0x0a || buffer[length] === 0x0d) {
+        complete = true;
+        break;
+      }
+      length++;
+    }
+    const answer = buffer.toString("utf8", 0, length).trim().toLowerCase();
+    return complete && (answer === "y" || answer === "yes");
+  }
+
+  codexTrustSpan(text, entry) {
+    const start = text.indexOf(entry.text);
+    if (start === -1) return { missing: true };
+    if (start !== text.lastIndexOf(entry.text)) return { exact: false };
+    const headerAt = entry.text.indexOf("[hooks.state.");
+    if (headerAt < 0 || !["", "\n", "\n\n", "\r\n", "\r\n\r\n"].includes(entry.text.slice(0, headerAt))) {
+      return { exact: false };
+    }
+    let before;
+    let after;
     try {
-      answer = buffer.toString("utf8", 0, fs.readSync(0, buffer, 0, buffer.length, null));
-    } catch {}
-    return /^\s*y(es)?\s*$/i.test(answer);
+      before = parseToml(text);
+      if (before.hooks?.state?.[entry.key]?.trusted_hash !== entry.hash) return { exact: false };
+      const expected = structuredClone(before);
+      delete expected.hooks.state[entry.key];
+      if (!Object.keys(expected.hooks.state).length) delete expected.hooks.state;
+      if (!Object.keys(expected.hooks).length) delete expected.hooks;
+      after = parseToml(text.slice(0, start) + text.slice(start + entry.text.length));
+      if (!isDeepStrictEqual(after, expected)) return { exact: false };
+    } catch {
+      return { exact: false };
+    }
+    return { exact: true, text: text.slice(0, start) + text.slice(start + entry.text.length) };
   }
 
   // Append whole owned hooks.state tables to config.toml and remove only unmodified owned ones.
   codexTrustPlans(state, plans, items, { uninstall = false, promptItems = items } = {}) {
     const owned = state?.codex_trust ?? [];
+    const expected = snapshot(this.codexSettings);
     const [data] = this.nativeConfig("codex");
     if (data === null) {
       if (owned.length) throw new Conflict("owned Codex trust entries are missing; restore config.toml, then rerun awb trust");
       return [[], []];
+    }
+    if (!unchangedSnapshot(this.codexSettings, expected)) {
+      throw new Conflict("Codex config.toml changed while setup was planning trust; retain the edited file and rerun awb install or review trust with /hooks");
     }
     const original = (plans.has(this.codexSettings) ? plans.get(this.codexSettings)[1] : data).toString("utf8");
     let text = original;
     const wanted = new Map(uninstall ? [] : items.map((item) => [item.key, item]));
     const record = [];
     const messages = [];
+    const originalStates = this.codexHookStates(original);
     for (const entry of owned) {
       const item = wanted.get(entry.key);
-      const headerAt = entry.text.indexOf("[hooks.state.");
-      const table = headerAt < 0 ? "" : entry.text.slice(headerAt);
-      const at = table ? text.indexOf(table) : -1;
-      const unique = at !== -1 && at === text.lastIndexOf(table);
-      const boundary = at < 0 ? null : /\r?\n(?=\s*\[)/g;
-      const next = at < 0 ? -1 : (() => { boundary.lastIndex = at + table.length; return boundary.exec(text)?.index ?? text.length; })();
-      const section = at < 0 ? "" : text.slice(at, next);
-      let exact = unique && (section === table || section === table + "\n" || section === table + "\r\n");
-      if (exact) {
-        try { exact = parseToml(table).hooks?.state?.[entry.key]?.trusted_hash === entry.hash; }
-        catch { exact = false; }
-      }
-      if (item && item.hash === entry.hash && exact) record.push(entry);
-      else if ((!item || item.hash !== entry.hash) && exact) text = text.slice(0, at) + text.slice(next);
-      else if (!item || item.hash !== entry.hash) {
+      const span = this.codexTrustSpan(text, entry);
+      if (item && item.hash === entry.hash && span.exact) record.push(entry);
+      else if ((!item || item.hash !== entry.hash) && span.exact) text = span.text;
+      else if (!span.missing || originalStates[entry.key] !== undefined) {
         messages.push(`left foreign or changed Codex hooks.state entry unchanged: ${entry.key}; review with /hooks in Codex`);
       }
     }
     if (uninstall) {
-      if (text !== original) plans.set(this.codexSettings, ["file", Buffer.from(text, "utf8"), 0o600, null, data]);
+      if (text !== original) plans.set(this.codexSettings, ["file", Buffer.from(text, "utf8"), 0o600, null, expected]);
       return [record, messages];
     }
     const states = this.codexHookStates(text);
@@ -1745,18 +1788,24 @@ export class Setup {
     }
     if (pending.length) {
       if (this.confirmCodexTrust()) {
-        let edited = text;
-        const added = [];
-        for (const item of pending) {
-          const chunk = (edited.length && !edited.endsWith("\n") ? "\n" : "") + (edited.length ? "\n" : "") +
-            `[hooks.state.${JSON.stringify(item.key)}]\ntrusted_hash = ${JSON.stringify(item.hash)}\n`;
-          edited += chunk;
-          added.push({ key: item.key, hash: item.hash, text: chunk });
-        }
         try {
-          this.codexHookStates(edited);
-          text = edited;
-          record.push(...added);
+          const [, , liveLists] = this.codexHookPlans(state, new Map(), { status: true });
+          const liveItems = this.codexTrustItems(state?.codex_hooks ?? [], liveLists);
+          if (!pending.every((item) => liveItems.some((live) => live.key === item.key && live.hash === item.hash))) {
+            messages.push("Codex hooks changed after consent was requested; review the current hooks with /hooks, then rerun awb update");
+          } else {
+            let edited = text;
+            const added = [];
+            for (const item of pending) {
+              const chunk = (edited.length && !edited.endsWith("\n") ? "\n" : "") + (edited.length ? "\n" : "") +
+                `[hooks.state.${JSON.stringify(item.key)}]\ntrusted_hash = ${JSON.stringify(item.hash)}\n`;
+              edited += chunk;
+              added.push({ key: item.key, hash: item.hash, text: chunk });
+            }
+            this.codexHookStates(edited);
+            text = edited;
+            record.push(...added);
+          }
         } catch {
           messages.push("could not add Codex hook trust safely; run /hooks in Codex to trust awb's Codex hooks.");
         }
@@ -1764,7 +1813,7 @@ export class Setup {
         messages.push("Run /hooks in Codex once to trust awb's Codex hooks.");
       }
     }
-    if (text !== original) plans.set(this.codexSettings, ["file", Buffer.from(text, "utf8"), 0o600, null, data]);
+    if (text !== original) plans.set(this.codexSettings, ["file", Buffer.from(text, "utf8"), 0o600, null, expected]);
     return [record, messages];
   }
 
@@ -2036,15 +2085,45 @@ export class Setup {
     const handoff = process.env.AWB_LOCK_HANDOFF;
     if (handoff) {
       const tokenFile = path.join(this.lockPath, "handoff");
-      let token = "";
-      try { token = fs.readFileSync(tokenFile, "utf8"); } catch {}
-      if (token !== handoff || Number(fs.readFileSync(path.join(this.lockPath, "pid"), "utf8")) !== process.ppid) {
-        throw new Conflict("invalid internal install lock handoff; rerun awb update");
+      const ownerFile = path.join(this.lockPath, "handoff-owner");
+      const pidFile = path.join(this.lockPath, "pid");
+      let pidTemporary;
+      let transferred = false;
+      try {
+        fs.writeFileSync(ownerFile, String(process.pid), { mode: 0o600, flag: "wx" });
+        const parent = Number(fs.readFileSync(pidFile, "utf8"));
+        if (fs.readFileSync(tokenFile, "utf8") !== handoff || parent !== process.ppid || !pidAlive(parent)) {
+          throw new Conflict("invalid internal install lock handoff; rerun awb update");
+        }
+        pidTemporary = path.join(this.lockPath, `pid-${process.pid}.tmp`);
+        const descriptor = fs.openSync(pidTemporary, "wx", 0o600);
+        try {
+          fs.writeFileSync(descriptor, String(process.pid));
+          fs.fsyncSync(descriptor);
+        } finally { fs.closeSync(descriptor); }
+        if (fs.readFileSync(tokenFile, "utf8") !== handoff ||
+            Number(fs.readFileSync(pidFile, "utf8")) !== parent || !lockHandoffOwner(this.lockPath)) {
+          throw new Conflict("internal install lock changed during handoff; rerun awb update");
+        }
+        fs.renameSync(pidTemporary, pidFile);
+        transferred = true;
+        fs.unlinkSync(tokenFile);
+        fs.unlinkSync(ownerFile);
+        const input = process.env.AWB_REFRESH_TRUST_INPUTS;
+        try {
+          const parsed = input === undefined ? null : JSON.parse(input);
+          this.updateTrustInputs = Array.isArray(parsed) && parsed.every((item) => isDict(item) &&
+            ["hash", "key", "label"].every((key) => typeof item[key] === "string")) ? parsed : null;
+        } catch { this.updateTrustInputs = null; }
+        delete process.env.AWB_LOCK_HANDOFF;
+        delete process.env.AWB_REFRESH_TRUST_INPUTS;
+        try { return action(); } finally { releaseLock(this.lockPath); }
+      } catch (error) {
+        if (pidTemporary && present(pidTemporary)) fs.unlinkSync(pidTemporary);
+        if (present(ownerFile) && Number(fs.readFileSync(ownerFile, "utf8")) === process.pid) fs.unlinkSync(ownerFile);
+        if (transferred) releaseLock(this.lockPath);
+        throw error;
       }
-      fs.unlinkSync(tokenFile);
-      fs.writeFileSync(path.join(this.lockPath, "pid"), String(process.pid));
-      delete process.env.AWB_LOCK_HANDOFF;
-      try { return action(); } finally { releaseLock(this.lockPath); }
     }
     mkdirLeaf(this.root, 0o700);
     for (let attempt = 0; ; attempt++) {
@@ -2095,8 +2174,7 @@ export class Setup {
         const updated = { ...state, codex_trust: record };
         plans.set(this.statePath, ["file", Buffer.from(dumps(updated, { indent: 2, sortKeys: true }) + "\n"), 0o600]);
         transaction(plans, () => { for (const [file, plan] of plans) {
-          if (file === this.codexSettings && plan[4]) atomic(file, plan[1], 0o600,
-            (temporary, target) => replaceIfUnchanged(target, plan[4], temporary));
+          if (file === this.codexSettings && plan[4]) atomicIfUnchanged(file, plan[1], plan[2], plan[4]);
           else atomic(file, plan[1]);
         } });
       }
@@ -2175,14 +2253,19 @@ export class Setup {
           agySeparator = false;
         }
       }
+      const codexSettingsBefore = snapshot(this.codexSettings);
       const [nativePlans, nativeRecord] = this.nativePlans(state, this.contextValues());
+      if (process.env.AWB_REFRESH_CODEX_TRUST === "1" && nativePlans.has(this.codexSettings) &&
+          !unchangedSnapshot(this.codexSettings, codexSettingsBefore)) {
+        throw new Conflict("Codex config.toml changed while update was planning settings; retain the edit and rerun awb update");
+      }
       const [hookRecord] = this.hookPlans(state, nativePlans);
-      const [, , priorCodexLists] = this.codexHookPlans(state, new Map(), { status: true });
-      const priorTrustItems = this.codexTrustItems(state?.codex_hooks ?? [], priorCodexLists);
       const [codexHookRecord, , codexLists] = this.codexHookPlans(state, nativePlans);
       trustItems = this.codexTrustItems(codexHookRecord, codexLists);
-      const codexTrustRecord = (state?.codex_trust ?? []).filter((entry) =>
-        trustItems.some((item) => item.key === entry.key && item.hash === entry.hash));
+      const codexTrustRecord = process.env.AWB_REFRESH_CODEX_TRUST === "1"
+        ? state?.codex_trust ?? []
+        : (state?.codex_trust ?? []).filter((entry) =>
+          trustItems.some((item) => item.key === entry.key && item.hash === entry.hash));
       desired = this.desiredAgents();
       this.checkAgents(state, Object.keys(desired));
       const fragments = present(this.models) ? this.personalWorkerFragments() : [];
@@ -2286,7 +2369,12 @@ export class Setup {
             changed = atomic(file, plan[1]) || changed;
           }
         }
-        for (const [file, plan] of nativePlans) changed = atomic(file, plan[1]) || changed;
+        for (const [file, plan] of nativePlans) {
+          const updated = file === this.codexSettings && process.env.AWB_REFRESH_CODEX_TRUST === "1"
+            ? atomicIfUnchanged(file, plan[1], plan[2], codexSettingsBefore)
+            : atomic(file, plan[1]);
+          changed = updated || changed;
+        }
         if (agySelected || agyOwned || state?.antigravity_import?.owned) changed = atomic(this.gemini, gemini) || changed;
         const keepForeignAwb = () => {
           collision = this.awbLauncher;
@@ -2327,9 +2415,9 @@ export class Setup {
         const committed = this.load();
         const [, , lists] = this.codexHookPlans(committed, new Map(), { status: true });
         const currentItems = this.codexTrustItems(committed.codex_hooks ?? [], lists);
-        const configBeforeTrust = read(this.codexSettings);
-        const priorByLabel = new Map(priorTrustItems.map((item) => [item.label, item]));
-        const promptItems = state ? currentItems.filter((item) => {
+        const oldTrustItems = this.updateTrustInputs;
+        const priorByLabel = new Map((oldTrustItems ?? []).map((item) => [item.label, item]));
+        const promptItems = state && Array.isArray(oldTrustItems) ? currentItems.filter((item) => {
           const prior = priorByLabel.get(item.label);
           return !prior || prior.key !== item.key || prior.hash !== item.hash;
         }) : [];
@@ -2340,8 +2428,7 @@ export class Setup {
           trustPlans.set(this.statePath, ["file", Buffer.from(dumps(refreshed, { indent: 2, sortKeys: true }) + "\n"), 0o600]);
           transaction(trustPlans, () => {
             for (const [file, plan] of trustPlans) {
-              if (file === this.codexSettings) atomic(file, plan[1], 0o600,
-                (temporary, target) => replaceIfUnchanged(target, configBeforeTrust, temporary));
+              if (file === this.codexSettings && plan[4]) atomicIfUnchanged(file, plan[1], plan[2], plan[4]);
               else atomic(file, plan[1]);
             }
           });
@@ -2571,7 +2658,10 @@ export class Setup {
       if (state.antigravity_import?.owned) plans.set(this.gemini,
         state.antigravity_import.created && gemini.length === 0 ? ["absent", null, null] : ["file", gemini, 0o600]);
       transaction(plans, () => {
-        for (const [file, plan] of nativePlans) atomic(file, plan[1]);
+        for (const [file, plan] of nativePlans) {
+          if (file === this.codexSettings && plan[4]) atomicIfUnchanged(file, plan[1], plan[2], plan[4]);
+          else atomic(file, plan[1]);
+        }
         if (state.antigravity_import?.owned) {
           if (state.antigravity_import.created && gemini.length === 0) {
             fs.unlinkSync(this.gemini);
@@ -2640,6 +2730,16 @@ export class Setup {
     if (!args.length) throw new Conflict("empty skills command; provide an executable command with --skills-cmd");
     this.withLock(() => {
       this.preflight({ config: false });
+      let refreshTrustInputs = null;
+      const previousState = this.load();
+      if (previousState) {
+        try {
+          const [, , previousLists] = this.codexHookPlans(previousState, new Map(), { status: true });
+          refreshTrustInputs = this.codexTrustItems(previousState.codex_hooks ?? [], previousLists);
+        } catch {
+          // Invalid old inputs must not block the skills refresh or trigger automatic consent.
+        }
+      }
       if (stale.length) {
         for (const name of stale) delete native.skills[name];
         const temporary = `${lockFile}.${process.pid}.tmp`;
@@ -2664,6 +2764,7 @@ export class Setup {
       if (!this.isRealHome) delete installEnv.XDG_STATE_HOME;
       installEnv.AWB_LOCK_HANDOFF = token;
       installEnv.AWB_REFRESH_CODEX_TRUST = "1";
+      installEnv.AWB_REFRESH_TRUST_INPUTS = JSON.stringify(refreshTrustInputs);
       const installed = spawnSync(process.execPath, [this.script, "--home", this.home, "install"], { stdio: "inherit", env: installEnv });
       if (installed.error) throw installed.error;
       if (installed.status !== 0) throw new Conflict(`fresh install failed (${installed.status ?? installed.signal}); rerun awb install`);
