@@ -26,7 +26,7 @@ const { parse: parseToml } = await import("../vendor/smol-toml/index.js");
 
 export const VERSION = "1";
 // Agent Workbench release; tests keep it equal to package.json.
-export const RELEASE = "0.2.65";
+export const RELEASE = "0.2.66";
 const SOURCE = "onsager-ai/agent-workbench";
 const WORKERS_SOURCE_MISSING = "regeneration needs workers.yml restored";
 const serializeWorkers = (bundle) => Buffer.from(dumps(bundle, { indent: 2 }) + "\n");
@@ -49,11 +49,14 @@ const CLAUDE_HOOK_MATCHERS = {
 };
 const claudeHookKey = (event, matcher) => matcher === undefined ? event : `${event}:${matcher}`;
 const windows = process.platform === "win32";
-const CODEX_HOOK_MATCHERS = ["Agent|spawn_agent", "Bash", "mcp__t3_code__delegate_task", "mcp__t3_code__t3_thread_send", "mcp__t3_code__t3_thread_(list|read)", "mcp__t3_code__t3_thread_launch", "mcp__t3_code__t3_thread_configure", "mcp__t3_code__schedule_task", "mcp__t3_code__create_threads", "mcp__t3_code__watch_pull_request", "mcp__t3_code__preview_.*", "mcp__t3_code__t3_preview_.*", "mcp__t3_code_direct__(preview_|t3_preview_).*", "^apply_patch$",
-  "^mcp__t3_code_direct__(delegate_task|t3_thread_(list|read|launch|configure)|create_threads|schedule_task)$",
+const CODEX_DIRECT_DELEGATION_MATCHER = "^mcp__t3_code_direct__(delegate_task|t3_thread_launch|t3_thread_configure|create_threads|schedule_task)$";
+const CODEX_265_COMBINED_MATCHER = "^mcp__t3_code_direct__(delegate_task|t3_thread_(list|read|launch|configure)|create_threads|schedule_task)$";
+const CODEX_HOOK_MATCHERS = ["Agent|spawn_agent", "Bash", "mcp__t3_code__delegate_task", "mcp__t3_code__t3_thread_send", "mcp__t3_code__t3_thread_launch", "mcp__t3_code__t3_thread_configure", "mcp__t3_code__schedule_task", "mcp__t3_code__create_threads", "mcp__t3_code__watch_pull_request", "mcp__t3_code__preview_.*", "mcp__t3_code__t3_preview_.*", "mcp__t3_code_direct__(preview_|t3_preview_).*", "^apply_patch$",
+  CODEX_DIRECT_DELEGATION_MATCHER,
   "^mcp__t3_code_direct__watch_pull_request$", "^exec_command$", "^mcp__t3_code_direct__t3_thread_send$",
   ...(windows ? ["^(PowerShell|powershell)$"] : []), "^mcp__t3_code(?:_direct)?__t3_environment_(?:un)?link$"];
-const CODEX_HOOK_LEGACY_MATCHERS = new Set(["^mcp__t3_code_direct__(delegate_task|t3_thread_launch|t3_thread_configure|create_threads|schedule_task)$"]);
+const CODEX_HOOK_LEGACY_MATCHERS = new Set(["Read|Grep|Glob", "mcp__t3_code__t3_thread_(list|read)", CODEX_265_COMBINED_MATCHER]);
+
 function semverParts(value) {
   const match = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/.exec(value);
   return match && [Number(match[1]), Number(match[2]), Number(match[3]), match[4]?.split(".") ?? null];
@@ -1491,12 +1494,16 @@ export class Setup {
     return result;
   }
 
-  nativePlans(state, desired, { uninstall = false, status = false } = {}) {
+  nativePlans(state, desired, { uninstall = false, status = false, preserveCodex = false } = {}) {
     const owned = state?.native ?? {};
     const plans = new Map();
     const record = {};
     const report = {};
     for (const kind of ["claude", "codex"]) {
+      if (kind === "codex" && preserveCodex) {
+        if (has(owned, kind)) record[kind] = owned[kind];
+        continue;
+      }
       const old = owned[kind] ?? {};
       const wanted = uninstall || desired === null ? {} : desired[kind];
       const settingKeys = [...new Set([...Object.keys(old), ...Object.keys(wanted)])].sort();
@@ -1605,7 +1612,7 @@ export class Setup {
     return [status ? owned : record, report];
   }
 
-  // Codex user hooks live in ~/.codex/hooks.json with the same ownership rules as the Claude entries.
+  // Codex keys native trust by group and handler index. Keep existing entries and append new ones.
   codexHookPlans(state, plans, { uninstall = false, status = false } = {}) {
     const owned = state?.codex_hooks ?? [];
     const directory = path.dirname(this.codexHooks);
@@ -1645,6 +1652,7 @@ export class Setup {
       } else command = args.map(shellQuote).join(" ");
       handler = { type: "command", command, timeout: CODEX_HOOK_TIMEOUT };
     }
+    const entryFor = (matcher) => ({ ...(matcher === undefined ? {} : { matcher }), hooks: [{ ...handler }] });
     const contains = (list, entry) => list.some((item) => isDeepStrictEqual(item, entry));
     const report = {};
     const record = [];
@@ -1653,23 +1661,32 @@ export class Setup {
     for (const event of CODEX_POLICY_EVENTS) {
       const current = hooks[event] ?? [];
       const previous = owned.filter((entry) => codexPolicyEvent(entry) === event);
-      const desired = handler === null ? [] : (event === "PreToolUse" ? CODEX_HOOK_MATCHERS : [undefined])
-        .map((matcher) => ({ ...(matcher === undefined ? {} : { matcher }), hooks: [{ ...handler }] }));
+      const desired = handler === null ? [] : (event === "PreToolUse" ? CODEX_HOOK_MATCHERS : [undefined]).map(entryFor);
       const updated = [...current];
-      for (const { event: _event, ...entry } of previous) {
-        const matches = current.filter((item) => isDeepStrictEqual(item, entry));
-        if (matches.length > 1) throw new Conflict("owned Codex hook is duplicated; remove the duplicate entry, then rerun awb install");
+      const installedMatchers = new Set();
+      for (const ownership of previous) {
+        const { event: _event, ...entry } = ownership;
+        const matches = updated.filter((item) => isDeepStrictEqual(item, entry));
+        if (matches.length > 1) {
+          throw new Conflict("owned Codex hook is duplicated; remove the duplicate entry, then rerun awb install");
+        }
         report[entry.matcher ?? event] = matches.length ? "applied" : "missing";
-        if (!status && matches.length && !contains(desired, entry)) {
-          updated.splice(updated.indexOf(matches[0]), 1);
+        if (status) continue;
+        if (uninstall) {
+          if (matches.length) updated.splice(updated.indexOf(matches[0]), 1);
+        } else {
+          // A local edit does not replace the original ownership record.
+          record.push(ownership);
+          if (matches.length) installedMatchers.add(entry.matcher);
         }
       }
       if (!status) {
         for (const entry of desired) {
+          if (entry.matcher === CODEX_DIRECT_DELEGATION_MATCHER && installedMatchers.has(CODEX_265_COMBINED_MATCHER)) continue;
+          if (installedMatchers.has(entry.matcher) || contains(updated, entry)) continue;
           const ownership = event === "UserPromptSubmit" ? { ...entry, event } : entry;
-          const exists = contains(updated, entry);
-          if (!exists || contains(previous, ownership)) record.push(ownership);
-          if (!exists) updated.push(entry);
+          if (!contains(previous, ownership)) record.push(ownership);
+          updated.push(entry);
         }
         if (!isDeepStrictEqual(updated, current)) changes[event] = updated;
       }
@@ -1774,13 +1791,13 @@ export class Setup {
   }
 
   // Report trust per owned hook: trusted, untrusted (no state entry) or modified (state names another hash).
-  codexTrustStatus(items) {
+  codexTrustStatuses(items) {
     const [data] = this.nativeConfig("codex");
     const states = data === null ? {} : this.codexHookStates(data.toString("utf8"));
-    return Object.fromEntries(items.map((item) => {
+    return items.map((item) => {
       const existing = states[item.key];
       return [item.label, existing === undefined ? "untrusted" : isDict(existing) && existing.trusted_hash === item.hash ? "trusted" : "modified"];
-    }));
+    });
   }
 
   backupName(file) {
@@ -1889,8 +1906,7 @@ export class Setup {
         const names = isDict(entry) ? Object.keys(entry).sort().join(",") : "";
         const inner = isDict(entry) ? entry.hooks : null;
         if (!(names === "hooks,matcher" || names === "hooks" || (names === "event,hooks" && entry.event === "UserPromptSubmit"))
-            || (has(entry, "matcher") && !CODEX_HOOK_MATCHERS.includes(entry.matcher) &&
-              !CODEX_HOOK_LEGACY_MATCHERS.has(entry.matcher) && entry.matcher !== "Read|Grep|Glob")
+            || (has(entry, "matcher") && !CODEX_HOOK_MATCHERS.includes(entry.matcher) && !CODEX_HOOK_LEGACY_MATCHERS.has(entry.matcher))
             || !Array.isArray(inner) || inner.length !== 1 || !isDict(inner[0])
             || Object.keys(inner[0]).sort().join(",") !== "command,timeout,type"
             || inner[0].type !== "command" || typeof inner[0].command !== "string"
@@ -2016,7 +2032,9 @@ export class Setup {
     if (uninstall) {
       const current = present(this.workersPath) ? read(this.workersPath) : null;
       const drift = this.resolvedWorkersDrift(state, current);
-      if (drift) throw new Conflict(`resolved Worker configuration is ${drift}: ${this.workersPath}; run awb install to regenerate it, then retry uninstall`);
+      if (drift === "edited") {
+        throw new Conflict(`resolved Worker configuration is edited or foreign: ${this.workersPath}; move it aside, then retry uninstall`);
+      }
     }
     if (!uninstall) {
       this.desiredAgents({ warn: false, config });
@@ -2099,11 +2117,14 @@ export class Setup {
     this.preflight();
     let changed = false;
     let desired;
-    let trustItems;
+    let needsTrust = false;
     let collision;
     let workersAside;
+    let preserveCodex;
     this.withLock(() => {
       const [state, oldBlock, private_] = this.preflight();
+      // Saving the new release completes the one-time transition.
+      preserveCodex = state?.release === "0.2.65" && state.codex_hooks?.length > 0;
       const codexBefore = windows ? snapshot(this.codex) : null;
       const maintainAlias = !isOwnAwbBin(this.launcher);
       const awbKind = this.awbLauncherKind(state);
@@ -2164,12 +2185,18 @@ export class Setup {
           agySeparator = false;
         }
       }
-      const [nativePlans, nativeRecord] = this.nativePlans(state, this.contextValues());
+      const [nativePlans, nativeRecord] = this.nativePlans(state, this.contextValues(), { preserveCodex });
       const [hookRecord] = this.hookPlans(state, nativePlans);
-      const [codexHookRecord, , codexLists] = this.codexHookPlans(state, nativePlans);
-      trustItems = this.codexTrustItems(codexHookRecord, codexLists);
-      const codexTrustRecord = (state?.codex_trust ?? []).filter((entry) =>
-        trustItems.some((item) => item.key === entry.key && item.hash === entry.hash));
+      let codexHookRecord = state?.codex_hooks ?? [];
+      let codexTrustRecord = state?.codex_trust ?? [];
+      if (!preserveCodex) {
+        const [owned, , lists] = this.codexHookPlans(state, nativePlans);
+        codexHookRecord = owned;
+        const trustItems = this.codexTrustItems(owned, lists);
+        needsTrust = trustItems.length > 0 && this.codexTrustStatuses(trustItems).some(([, status]) => status !== "trusted");
+        codexTrustRecord = codexTrustRecord.filter((entry) =>
+          trustItems.some((item) => item.key === entry.key && item.hash === entry.hash));
+      }
       desired = this.desiredAgents();
       this.checkAgents(state, Object.keys(desired));
       const fragments = present(this.models) ? this.personalWorkerFragments() : [];
@@ -2319,11 +2346,15 @@ export class Setup {
     if (collision) console.warn(`warning: foreign awb found at ${collision}; use agent-workbench instead.`);
     const name = collision ? "agent-workbench" : "awb";
     const { command, onPath } = this.launcherHint(name);
-    if (!fromSetup && trustItems.length && Object.values(this.codexTrustStatus(trustItems)).some((status) => status !== "trusted")) {
+    if (!fromSetup && needsTrust) {
       console.log(`Run ${collision ? command : name} trust (or /hooks in Codex once) to trust awb's Codex hooks.`);
     }
     if (this.isRealHome && !onPath) this.printPathHint(name);
     refreshAntigravityWorkspaces(this, { skipWorkspace });
+    if (fromSetup) this.status({ internalSetup: true });
+    if (preserveCodex || (fromSetup && needsTrust)) {
+      console.log("Open /hooks in Codex to review awb's hook registrations.");
+    }
     return command;
   }
 
@@ -2384,7 +2415,7 @@ export class Setup {
       if (Object.hasOwn(result, "error")) errors.push(new Conflict(`${result.error}; run awb install after resolving the configuration`));
     }
     if (!Object.hasOwn(codexHookStatus, "error")) {
-      try { report.codex_trust = this.codexTrustStatus(this.codexTrustItems(codexOwned, codexLists)); }
+      try { report.codex_trust = Object.fromEntries(this.codexTrustStatuses(this.codexTrustItems(codexOwned, codexLists))); }
       catch (error) { report.codex_trust_error = error.message; errors.push(new Conflict(`${error.message}; resolve Codex config.toml, then run awb status --json`)); }
     } else report.codex_trust_error = codexHookStatus.error;
     if (bundle !== undefined) {
@@ -2439,10 +2470,10 @@ export class Setup {
         if (untrusted) {
           const command = this.awbCollision(this.awbLauncherKind(state)) ? this.launcherHint("agent-workbench").command : "awb";
           add("action needed", "Codex hook trust", `${untrusted} hook${untrusted === 1 ? " is" : "s are"} untrusted`,
-            `run ${command} trust or review with /hooks in Codex`);
+            internalSetup ? "" : `run ${command} trust or review with /hooks in Codex`);
         }
         if (modified) add("action needed", "Codex hook trust", `${modified} foreign or changed trust entr${modified === 1 ? "y was" : "ies were"} left unchanged`,
-          "review the intended hooks with /hooks in Codex");
+          internalSetup ? "" : "review the intended hooks with /hooks in Codex");
       }
       add(report.personal_package.present ? "ok" : "optional", "Personal package",
         report.personal_package.present ? "installed" : "not installed; adds private instructions and personal Worker overrides");
@@ -2522,7 +2553,7 @@ export class Setup {
       for (const file of nativePlans.keys()) this.backup(this.backupName(file), file);
       // Keep current personal bytes, never restore an old snapshot over them.
       const agents = new Map(Object.keys(state.agents).map((name) => [this.agentPath(name), ["absent", null, null]]));
-      if (state.workers_hash) agents.set(this.workersPath, ["absent", null, null]);
+      if (state.workers_hash && present(this.workersPath)) agents.set(this.workersPath, ["absent", null, null]);
       const instructions = new Map([["shared", private_], ["codex", private_], ["claude", claude]]
         .map(([name, bytes]) => [this[name], state.created?.[name] && bytes.length === 0
           ? ["absent", null, null] : ["file", bytes, 0o600]]));
@@ -2553,7 +2584,16 @@ export class Setup {
             syncDir(path.dirname(file));
           }
         }
-        for (const file of agents.keys()) if (present(file)) fs.unlinkSync(file);
+        for (const file of agents.keys()) {
+          if (!present(file)) continue;
+          if (file === this.workersPath) {
+            inspect(file, this.home);
+            if (this.resolvedWorkersDrift(state, read(file))) {
+              throw new Conflict(`resolved Worker configuration changed during uninstall: ${file}; move it aside, then retry uninstall`);
+            }
+          }
+          fs.unlinkSync(file);
+        }
         for (const file of launchers) {
           if (file === this.awbLauncher && this.awbLauncherKind(state) !== "managed") plans.delete(file);
           else fs.unlinkSync(file);
@@ -2942,13 +2982,7 @@ export function main(argv = process.argv.slice(2)) {
     else if (args.command === "update") return setup.update(args.skillsCmd);
     else if (args.command === "status") setup.status({ json: args.json, verbose: args.verbose });
     else if (args.command === "trust") setup.trust();
-    else if (args.command === "install") {
-      setup.install({ skipWorkspace: args.workspace, fromSetup: args.fromSetup });
-      if (args.fromSetup) {
-        const report = setup.status({ internalSetup: true });
-        if (Object.values(report.codex_trust).some((status) => status === "untrusted")) setup.trust();
-      }
-    }
+    else if (args.command === "install") setup.install({ skipWorkspace: args.workspace, fromSetup: args.fromSetup });
     else setup[args.command]();
     if (args.workspace !== undefined) antigravityWorkspace(args.workspace, setup);
     return 0;

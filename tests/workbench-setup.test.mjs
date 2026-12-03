@@ -2259,8 +2259,8 @@ process.stdout.write(${JSON.stringify(stdout)});
 
   const codexHandler = (f) => ({ type: "command", command: f.codexHookCommand, timeout: 30 });
   const codexEnvironmentMatcher = "^mcp__t3_code(?:_direct)?__t3_environment_(?:un)?link$";
-  const CODEX_MATCHERS = ["Agent|spawn_agent", "Bash", "mcp__t3_code__delegate_task", "mcp__t3_code__t3_thread_send", "mcp__t3_code__t3_thread_(list|read)", "mcp__t3_code__t3_thread_launch", "mcp__t3_code__t3_thread_configure", "mcp__t3_code__schedule_task", "mcp__t3_code__create_threads", "mcp__t3_code__watch_pull_request", "mcp__t3_code__preview_.*", "mcp__t3_code__t3_preview_.*", "mcp__t3_code_direct__(preview_|t3_preview_).*", "^apply_patch$",
-    "^mcp__t3_code_direct__(delegate_task|t3_thread_(list|read|launch|configure)|create_threads|schedule_task)$",
+  const CODEX_MATCHERS = ["Agent|spawn_agent", "Bash", "mcp__t3_code__delegate_task", "mcp__t3_code__t3_thread_send", "mcp__t3_code__t3_thread_launch", "mcp__t3_code__t3_thread_configure", "mcp__t3_code__schedule_task", "mcp__t3_code__create_threads", "mcp__t3_code__watch_pull_request", "mcp__t3_code__preview_.*", "mcp__t3_code__t3_preview_.*", "mcp__t3_code_direct__(preview_|t3_preview_).*", "^apply_patch$",
+    "^mcp__t3_code_direct__(delegate_task|t3_thread_launch|t3_thread_configure|create_threads|schedule_task)$",
     "^mcp__t3_code_direct__watch_pull_request$", "^exec_command$", "^mcp__t3_code_direct__t3_thread_send$"];
   if (windows) CODEX_MATCHERS.push("^(PowerShell|powershell)$");
   CODEX_MATCHERS.push(codexEnvironmentMatcher);
@@ -2312,35 +2312,25 @@ process.stdout.write(${JSON.stringify(stdout)});
     }
   });
 
-  test("status and install upgrade the exact 0.2.64 Codex hook matcher", () => {
+  test("install keeps retired Codex matchers and the original handlers for existing owned matchers", () => {
     const f = new Fixture();
     f.installOrchestration();
     f.run("install");
     const hooks = f.json(f.codexHooksPath);
     const state = f.stateJson();
-    const previousMatcher = "^mcp__t3_code_direct__(delegate_task|t3_thread_launch|t3_thread_configure|create_threads|schedule_task)$";
-    const currentMatcher = "^mcp__t3_code_direct__(delegate_task|t3_thread_(list|read|launch|configure)|create_threads|schedule_task)$";
-    const foreign = { matcher: "Bash", hooks: [{ type: "command", command: "personal-hook" }] };
-    hooks.hooks.PreToolUse.push(foreign);
-    hooks.hooks.PreToolUse = hooks.hooks.PreToolUse
-      .filter((entry) => entry.matcher !== "mcp__t3_code__t3_thread_(list|read)")
-      .map((entry) => entry.matcher === currentMatcher ? { ...entry, matcher: previousMatcher } : entry);
-    state.codex_hooks = state.codex_hooks
-      .filter((entry) => entry.matcher !== "mcp__t3_code__t3_thread_(list|read)")
-      .map((entry) => entry.matcher === currentMatcher ? { ...entry, matcher: previousMatcher } : entry);
-    f.write(f.codexHooksPath, JSON.stringify(hooks));
+    const retired = { matcher: "mcp__t3_code__t3_thread_(list|read)", hooks: [codexHandler(f)] };
+    hooks.hooks.PreToolUse.push(retired);
+    state.codex_hooks.splice(CODEX_MATCHERS.length, 0, retired);
+    for (const entry of [hooks.hooks.PreToolUse[0], hooks.hooks.Stop[0], hooks.hooks.UserPromptSubmit[0],
+      ...state.codex_hooks.filter((entry) => !entry.matcher || entry.matcher === CODEX_MATCHERS[0])]) {
+      entry.hooks[0].timeout = 45;
+    }
+    const before = Buffer.from(JSON.stringify(hooks));
+    f.write(f.codexHooksPath, before);
     f.write(path.join(f.state, "state.json"), JSON.stringify(state));
-
-    assert.equal(JSON.parse(f.run("status").stdout).codex_hooks[previousMatcher], "applied");
     f.run("install");
-
-    const upgraded = f.json(f.codexHooksPath);
-    const matchers = upgraded.hooks.PreToolUse.map((entry) => entry.matcher);
-    assert.equal(matchers.filter((matcher) => matcher === previousMatcher).length, 0);
-    assert.equal(matchers.filter((matcher) => matcher === currentMatcher).length, 1);
-    assert.deepEqual(f.stateJson().codex_hooks.map((entry) => entry.matcher).filter(Boolean).sort(), [...CODEX_MATCHERS].sort());
-    assert.ok(upgraded.hooks.PreToolUse.some((entry) => isDeepStrictEqual(entry, foreign)));
-    assert.equal(upgraded.hooks.PreToolUse.filter((entry) => isDeepStrictEqual(entry, foreign)).length, 1);
+    assert.deepEqual(read(f.codexHooksPath), before);
+    assert.deepEqual(f.stateJson().codex_hooks, state.codex_hooks);
   });
 
   test("install appends new Codex tool hooks without shifting existing entries", () => {
@@ -2422,15 +2412,16 @@ process.stdout.write(${JSON.stringify(stdout)});
     assert.deepEqual(h.json(h.codexHooksPath).hooks.PreToolUse, [same]);
   });
 
-  test("codex hooks removed when orchestration is removed; invalid file conflicts", () => {
+  test("codex hooks are retained when orchestration is removed; invalid file conflicts", () => {
     const f = new Fixture();
     f.installOrchestration();
     f.run("install");
+    const before = read(f.codexHooksPath);
+    const owned = f.stateJson().codex_hooks;
     fs.rmSync(path.join(f.home, ".agents/skills/orchestrate-harnesses"), { recursive: true });
     f.run("install");
-    assert.deepEqual(f.stateJson().codex_hooks, []);
-    assert.deepEqual(f.json(f.codexHooksPath).hooks.PreToolUse, []);
-    assert.deepEqual(f.json(f.codexHooksPath).hooks.UserPromptSubmit, []);
+    assert.deepEqual(f.stateJson().codex_hooks, owned);
+    assert.deepEqual(read(f.codexHooksPath), before);
     for (const [index, data] of ['{"hooks":{"PreToolUse":{}}}', '{"hooks":{"UserPromptSubmit":{}}}', "{broken", '{"hooks":null}'].entries()) {
       const g = new Fixture();
       g.configureHome(path.join(g.temporary, `invalid-${index}`));

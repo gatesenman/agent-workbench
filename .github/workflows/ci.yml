@@ -39,6 +39,20 @@ jobs:
       - name: Verify installed Claude Code and Codex hooks
         if: ${{ !cancelled() }}
         run: node .github/validate.mjs hook-smoke
+      - uses: actions/checkout@v4
+        with:
+          repository: onsager-ai/agent-workbench
+          ref: 374fbfbf8b613eb5a4331f91d0925d3bbac1f0c6 # v0.2.64
+          path: .ci-awb-v0.2.64
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: onsager-ai/agent-workbench
+          ref: c3e4ea5c4adab7636163e7240739867124c953d7 # v0.2.65
+          path: .ci-awb-v0.2.65
+          persist-credentials: false
+      - name: Verify Codex hook trust across released installer upgrades
+        run: node .github/validate.mjs hook-upgrade .ci-awb-v0.2.64 .ci-awb-v0.2.65
 
   expo-starter:
     name: Expo starter (${{ matrix.platform }})
