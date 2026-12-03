@@ -69,7 +69,7 @@ For a peer listed natively in the same harness and machine, use native messaging
 
 ### File handoffs
 
-Do not put large or binary content in messages. For same-host handoffs, attach files with `t3_attachment_prepare_upload` and `t3_thread_send_attachments`. For cross-host handoffs, use `awb share put <file>`. For repository files, send the path, commit, and SHA-256. The policy hook denies message bodies over 16 KiB or with a contiguous Base64, Base64URL, or `data:` URI run over 1 KiB; exactly-at-limit bodies are allowed. Keep message bodies focused on text and references to the file.
+Agent messages carry no binary data or file bodies. Keep inline text short; snippets may be up to about 40 lines. For same-host handoffs, attach files with `t3_attachment_prepare_upload` and `t3_thread_send_attachments`. For cross-host handoffs, use `awb share put <file>` to upload and `awb share get <url|id>` to retrieve. For repository files, send the path, commit, and SHA-256. The policy hook denies message bodies over 16 KiB or with a contiguous Base64, Base64URL, or `data:` URI run over 1 KiB; exactly-at-limit bodies are allowed. These limits apply when the policy hook is installed and trusted for the sending harness. Keep message bodies focused on concise text and references to the file.
 
 ### Announcements and meetings
 
