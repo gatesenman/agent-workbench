@@ -3090,6 +3090,67 @@ describe("policy hook", () => {
     }
   });
 
+  test("outbound T3 message bodies enforce UTF-8 and encoded-run limits on every hook adapter", () => {
+    const denial = "Large or binary content isn't sent in messages. Same host: attach with t3_attachment_prepare_upload + t3_thread_send_attachments. Cross host: `awb share put <file>`. Repo files: send path + commit + sha256.";
+    const toolNames = {
+      claude: (name) => `mcp__t3-code__${name}`,
+      codex: (name) => `mcp__t3_code_direct__${name}`,
+      antigravity: (name) => `mcp_t3-code_${name}`,
+    };
+    const call = (host, name, input) => {
+      if (host === "antigravity") {
+        const result = antigravity({ name: toolNames[host](name), args: input }, {
+          T3CODE_THREAD_ID: "unmapped-thread", T3CODE_HOME: path.join(directory, "message-guard-t3"),
+        });
+        return result?.decision === "deny" ? result.reason : null;
+      }
+      const result = run(JSON.stringify({ hook_event_name: "PreToolUse", session_id: `message-guard-${host}`,
+        tool_name: toolNames[host](name), tool_input: input }), { env: {
+          T3CODE_HOME: path.join(directory, "message-guard-t3"), T3CODE_THREAD_ID: "",
+        }, args: ["--workers", workers, ...(host === "codex" ? ["--host", "codex"] : [])] });
+      const output = result.stdout ? JSON.parse(result.stdout).hookSpecificOutput : null;
+      return output?.permissionDecision === "deny" ? output.permissionDecisionReason : null;
+    };
+    const bodies = [
+      ["t3_thread_send", (body) => ({ message: body })],
+      ["t3_thread_launch", (body) => ({ message: body })],
+      ["delegate_task", (body) => ({ task: body, target: { model: "gpt-6-luna" } })],
+    ];
+    for (const host of Object.keys(toolNames)) {
+      for (const [name, args] of bodies) {
+        assert.equal(call(host, name, args("x".repeat(16 * 1024 + 1))), denial, `${host} ${name} size`);
+      }
+      assert.equal(call(host, "create_threads", { threads: [
+        { prompt: "Inspect the repository.", target: { environmentId: "env", projectId: "project", model: "gpt-6-luna" } },
+        { prompt: "x".repeat(16 * 1024 + 1), target: { environmentId: "env", projectId: "project", model: "gpt-6-luna" } },
+      ] }), denial, `${host} mixed batch`);
+    }
+    for (const tool_name of ["mcp__t3_code__t3_thread_send", "mcp__t3-code__t3_thread_send"]) {
+      const result = run(JSON.stringify({ hook_event_name: "PreToolUse", session_id: "message-guard-codex-alias",
+        tool_name, tool_input: { message: "x".repeat(16 * 1024 + 1) } }), { env: {
+        T3CODE_HOME: path.join(directory, "message-guard-t3"), T3CODE_THREAD_ID: "",
+      }, args: ["--workers", workers, "--host", "codex"] });
+      assert.equal(JSON.parse(result.stdout).hookSpecificOutput.permissionDecisionReason, denial, tool_name);
+    }
+
+    const send = (body, host = "claude") => call(host, "t3_thread_send", { message: body });
+    assert.equal(send("a ".repeat(8 * 1024)), null, "exact 16 KiB body");
+    assert.equal(send("é".repeat(8 * 1024)), null, "exact 16 KiB UTF-8 body");
+    assert.equal(send("é".repeat(8 * 1024 + 1)), denial, "UTF-8 byte overflow");
+    assert.equal(send("A".repeat(1024)), null, "exact Base64 run");
+    assert.equal(send("A".repeat(1025)), denial, "Base64 run overflow");
+    assert.equal(send("A".repeat(1022) + "=="), null, "exact Base64 run with padding");
+    assert.equal(send("A".repeat(1023) + "=="), denial, "padded Base64 run overflow");
+    assert.equal(send("a_-".repeat(342)), denial, "Base64URL run overflow");
+    const dataPrefix = "data:text/plain,";
+    assert.equal(send(dataPrefix + "x".repeat(1024 - dataPrefix.length)), null, "exact data URI run");
+    assert.equal(send(dataPrefix + "x".repeat(1025 - dataPrefix.length)), denial, "data URI run overflow");
+    assert.equal(send("Review this change. ".repeat(700)), null, "ordinary long brief under 16 KiB");
+    assert.equal(call("claude", "t3_thread_send", { message: "Short note.", attachment: { data: "A".repeat(2048) } }), null,
+      "attachment metadata is outside the body rule");
+    assert.equal(call("claude", "t3_thread_read", { message: "A".repeat(2048) }), null, "unrelated tool untouched");
+  });
+
   test("polling is denied", () => {
     for (const command of [
       "gh run watch 123", "gh run watch --help", "gh pr checks 1 --watch", "gh pr checks --watch=true", "gh pr checks 1 -w",

@@ -41,7 +41,11 @@ const RULE = {
   chiefInbox: "chief-inbox", workerSendMode: "worker-send-mode",
   antigravityAskQuestion: "antigravity-ask-question",
   ostromConnect: "ostrom-connect",
+  largeMessage: "large-message",
 };
+const OUTBOUND_MESSAGE_LIMIT = 16 * 1024;
+const ENCODED_RUN_LIMIT = 1024;
+const LARGE_MESSAGE_REASON = "Large or binary content isn't sent in messages. Same host: attach with t3_attachment_prepare_upload + t3_thread_send_attachments. Cross host: `awb share put <file>`. Repo files: send path + commit + sha256.";
 const T3_MODEL = "Set target.model (and effort in target.options) for the Worker tier you chose " +
   "before dispatching with delegate_task.";
 const READ_ONLY_STAMP = "This Worker is read-only: no file writes or edits (including write_file and edit_file), commits, pushes, PRs, or other state changes. " +
@@ -95,6 +99,22 @@ const isDict = (value) => value !== null && typeof value === "object" && !Array.
 function dict(value) {
   if (!isDict(value)) throw new TypeError("expected an object");
   return value;
+}
+
+function hasLargeOutboundMessage(tool, args) {
+  const bodies = tool === "mcp__t3_code__t3_thread_send" ? [args?.message]
+    : tool === "mcp__t3_code__t3_thread_launch" ? [args?.message]
+      : tool === "mcp__t3_code__delegate_task" ? [args?.task]
+        : tool === "mcp__t3_code__create_threads"
+          ? (Array.isArray(args?.threads) ? args.threads.map((thread) => thread?.prompt) : [])
+          : [];
+  for (const body of bodies) {
+    if (typeof body !== "string") continue;
+    if (body.length > OUTBOUND_MESSAGE_LIMIT || Buffer.byteLength(body, "utf8") > OUTBOUND_MESSAGE_LIMIT) return true;
+    if ([...body.matchAll(/[A-Za-z0-9+/_-]+={0,2}/g)].some(([run]) => Buffer.byteLength(run, "utf8") > ENCODED_RUN_LIMIT) ||
+        [...body.matchAll(/data:[^\s"'<>]*/gi)].some(([run]) => Buffer.byteLength(run, "utf8") > ENCODED_RUN_LIMIT)) return true;
+  }
+  return false;
 }
 
 function t3Identity() {
@@ -1952,7 +1972,7 @@ async function main() {
   let logModel;
   let role = "unknown";
   let enrolmentHint;
-  const emitPreToolUse = (decision, reason, rule) => {
+  const emitPreToolUse = (decision, reason, rule, includeEnrolmentHint = true) => {
     // Antigravity and Codex cannot present approval prompts for this hook.
     if ((agy || codex) && decision === "ask") {
       decision = "deny";
@@ -1960,7 +1980,7 @@ async function main() {
     }
     if (decision === "deny") {
       appendDenial(agy || codex ? host : "claude", logTool, rule, role, { cwd: logCwd, rawModel: logModel, workers, event });
-      if (enrolmentHint) reason += ` ${enrolmentHint}`;
+      if (includeEnrolmentHint && enrolmentHint) reason += ` ${enrolmentHint}`;
     }
     emit(agy ? { decision, ...(reason ? { reason } : {}) } : {
       hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: decision, permissionDecisionReason: reason },
@@ -2195,6 +2215,10 @@ async function main() {
     const normalizedTool = typeof tool === "string" ? tool.replaceAll("-", "_") : tool;
     const canonicalTool = codex && typeof normalizedTool === "string"
       ? normalizedTool.replace(/^mcp__t3_code_direct__/, "mcp__t3_code__") : normalizedTool;
+    if (hasLargeOutboundMessage(canonicalTool, args)) {
+      emitPreToolUse("deny", LARGE_MESSAGE_REASON, RULE.largeMessage, false);
+      return;
+    }
     const isSecretRequest = /^(?:mcp__t3_code(?:_direct)?__)?request_secret$/.test(canonicalTool);
     const isEnvironmentLink = /^(?:mcp__t3_code(?:_direct)?__)?t3_environment_(?:un)?link$/.test(canonicalTool);
     if ((isSecretRequest || isEnvironmentLink) &&

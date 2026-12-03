@@ -127,6 +127,8 @@ Set `policy.chief_pm: {environment: example-env, thread: example-thread}` in the
 
 The hook covers the matched T3 send tools, including the Codex direct alias once its new hook is trusted. It does not cover human messages, attachment sends, or changes to already queued messages.
 
+For all roles, matched `t3_thread_send.message`, `t3_thread_launch.message`, `delegate_task.task`, and each `create_threads.threads[].prompt` is limited to 16 KiB of UTF-8 and cannot contain a contiguous Base64, Base64URL, or `data:` URI run over 1 KiB. Exactly-at-limit bodies are allowed. A single oversized prompt denies the whole `create_threads` call. Claude's broad PreToolUse matcher and Antigravity's T3 MCP matcher already cover these calls. Codex hooks cover the underscore and direct aliases; run `awb install` to add the legacy hyphenated alias matcher, then trust the updated hook entry. This does not cover human messages, attachment sends, or changes to already queued messages.
+
 Managers never contact the owner directly. From Claude Code, Codex, or Antigravity, use `awb escalate --json` to prepare owner-level decisions, blockers, and alerts and MCP `t3_thread_send` to deliver them to `policy.chief_pm`.
 
 | Flag | Contract |
