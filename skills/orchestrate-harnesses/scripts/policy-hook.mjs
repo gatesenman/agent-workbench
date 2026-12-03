@@ -162,7 +162,7 @@ function hasWrappedEncodedRun(body) {
   let hexLength = 0;
   for (const line of body.split("\n")) {
     const row = line.trim();
-    if (/^[A-Za-z0-9+/_-]{2,}={0,2}$/.test(row)) {
+    if (row.length >= 60 && /^[A-Za-z0-9+/_-]+={0,2}$/.test(row)) {
       base64Length += row.length;
       if (base64Length > ENCODED_RUN_LIMIT) return true;
       if (row.endsWith("=")) base64Length = 0;

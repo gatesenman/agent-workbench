@@ -3256,7 +3256,10 @@ describe("policy hook", () => {
     const wrap = (encoded) => encoded.match(/.{1,76}/g).join("\r\n");
     const base64 = Buffer.alloc(768, 0x61).toString("base64");
     assert.equal(send(wrap(base64)), null, "wrapped Base64 at 1 KiB");
-    assert.equal(send(`Fixture:\n${wrap(base64 + "YQ==")}`), denial, "wrapped Base64 with a padded final row");
+    const paddedBase64 = Buffer.alloc(785, 0x61).toString("base64");
+    assert.equal(send(`Fixture:\n${wrap(paddedBase64)}`), denial, "wrapped Base64 with a padded 60-character final row");
+    const commitShas = Array.from({ length: 40 }, (_, index) => index.toString(16).padStart(40, "a"));
+    assert.equal(send(commitShas.join("\n")), null, "40 commit SHAs on separate lines");
     const hexRow = "de ad be ef 00 12 34 56  78 9a bc de f0 12 34 56";
     assert.equal(send(Array(32).fill(hexRow).join("\n")), null, "spaced hex at 1 KiB");
     assert.equal(send(`Fixture:\n${Array(33).fill(hexRow).join("\n")}`), denial, "spaced hex across rows");
