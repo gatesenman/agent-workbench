@@ -99,10 +99,10 @@ describe("policy hook", () => {
     child.stdin.end(JSON.stringify(event));
   });
 
-  function t3Env(thread = "mcp:launch:5f9a6b10-be25-429c-abb6-1ebd74859825") {
+  function t3Env(thread = "mcp:launch:5f9a6b10-be25-429c-abb6-1ebd74859825", environment = "env-1") {
     const home = path.join(directory, "t3");
     fs.mkdirSync(path.join(home, "userdata"), { recursive: true });
-    fs.writeFileSync(path.join(home, "userdata/environment-id"), "env-1\n");
+    fs.writeFileSync(path.join(home, "userdata/environment-id"), `${environment}\n`);
     return { PATH: process.env.PATH ?? "", T3CODE_HOME: home, T3CODE_THREAD_ID: thread };
   }
 
@@ -712,8 +712,9 @@ describe("policy hook", () => {
   });
 
   test("thread send checks the caller body before stamping a standard footer", () => {
-    const env = t3Env();
-    const thread = env.T3CODE_THREAD_ID;
+    const thread = `mcp:launch:${"a".repeat(56)}74859825`;
+    const environment = "744d0cc8-b55e-4728-b340-baddfe9ece57";
+    const env = t3Env(thread, environment);
     const rawFooter = "\n\n-- WB_MSG kind=result";
     const body = "a ".repeat(CALLER_BODY_LIMIT / 2).slice(0, CALLER_BODY_LIMIT - rawFooter.length);
     const message = body + rawFooter;
@@ -725,6 +726,7 @@ describe("policy hook", () => {
 
     const stamped = send(message, env).updatedInput.message;
     assert.ok(Buffer.byteLength(stamped, "utf8") - Buffer.byteLength(message, "utf8") <= 512);
+    assert.ok(stamped.includes(`from=${environment}/${thread} `));
     assert.match(stamped, /id=74859825:1 re=none$/);
     assert.equal(fs.readFileSync(counterPath(thread), "utf8"), "1");
   });
@@ -1692,6 +1694,18 @@ describe("policy hook", () => {
     assert.ok(Buffer.byteLength(exact, "utf8") - Buffer.byteLength(task, "utf8") <= 512);
     for (let i = 0; i < 4; i++) assert.equal(browserCall(session, "Read"), null);
     assert.match(browserCall(session, "Read").permissionDecisionReason, /sixth counted work call/);
+  });
+
+  test("the shipped read-only review stamp fits in the reserved bytes", () => {
+    const session = "review-stamp-size-session";
+    const tier = "haiku-review";
+    const task = "a ".repeat(CALLER_BODY_LIMIT / 2);
+    browserPrompt(session, "Delegate the review.");
+    const result = browserCall(session, "mcp__t3-code__delegate_task", { task, target: { model: tier } });
+    const stamped = result.updatedInput.task;
+    const tierStamp = bundle.base.tiers[tier].stamp;
+    assert.equal(stamped, readOnlyTask.replace("\nReview this change.", `\n${tierStamp}\n${task}`));
+    assert.ok(Buffer.byteLength(stamped, "utf8") - Buffer.byteLength(task, "utf8") <= 512);
   });
 
   test("delegate_task matches provider tiers only by exact provider and model", () => {
@@ -3306,8 +3320,10 @@ describe("policy hook", () => {
     const shortTailBase64 = "QUJD".repeat(256) + "QQ==";
     assert.equal(send(wrap(shortTailBase64)), denial, "wrapped Base64 with a padded 40-character final row");
     assert.equal(send(wrap("a_8-".repeat(257))), denial, "wrapped Base64URL with an unpadded 40-character final row");
-    assert.equal(send(`${wrap(base64)}\n_`), denial, "wrapped Base64URL counts a one-character tail");
-    assert.equal(send(`${wrap(base64)}\nQ==`), denial, "wrapped Base64 counts a padded tail of any alignment");
+    const openRunAtLimit = base64.match(/.{64}/g).join("\r\n");
+    assert.equal(send(openRunAtLimit), null, "wrapped Base64 at the limit before a short row");
+    assert.equal(send(`${openRunAtLimit}\n_`), denial, "wrapped Base64URL counts a one-character tail");
+    assert.equal(send(`${openRunAtLimit}\nQ==`), denial, "wrapped Base64 counts a padded tail of any alignment");
     assert.equal(send(`${wrap(base64.slice(0, 13 * 76))}\n${"A".repeat(36)}\nA`), null,
       "a short row ends the run after counting toward the exact limit");
     const commitShas = Array.from({ length: 40 }, (_, index) => index.toString(16).padStart(40, "a"));
