@@ -127,6 +127,8 @@ The Manager sync reference defines the opt-in gate, enrollment requirements, and
 
 Set `policy.chief_pm: {environment: example-env, thread: example-thread}` in the base private `workers.yml` and rerun `awb install`. A Manager's `t3_thread_send` to that exact T3 environment and thread requires a single final `WB_MSG` footer with `kind=decision-request`, `kind=blocked`, or `kind=alert`. For `kind=result`, the hook checks that `re` has the registered Chief PM thread's last eight characters, a colon, and a positive decimal ordinal. Copy the ID from the original request. The hook checks syntax without opening message history. Scheduled turns use the same rule. Send routine lane status and heartbeats to Ostrom.
 
+The hook covers the matched T3 send tools, including the Codex direct alias once its new hook is trusted. It does not cover human messages, attachment sends, or changes to already queued messages.
+
 Managers never contact the owner directly. From Claude Code, Codex, or Antigravity, use `awb escalate --json` to prepare owner-level decisions, blockers, and alerts and MCP `t3_thread_send` to deliver them to `policy.chief_pm`.
 
 | Flag | Contract |
@@ -149,7 +151,7 @@ The policy hook limits each matched outbound body to 16 KiB of UTF-8 for all rol
 
 Matched fields are `t3_thread_send.message`, `t3_thread_launch.message`, `delegate_task.task`, `schedule_task.prompt`, each `create_threads.threads[].prompt`, and native Claude `SendMessage` text and preview fields. One oversized prompt denies the entire `create_threads` call. `t3_thread_configure` has no free-form message field and stays outside this guard.
 
-Claude uses its broad PreToolUse matcher. Antigravity uses its opt-in matcher for T3 calls. Codex's existing matchers cover the underscore and direct aliases. Run `awb install` and trust the new hook entry to run all applicable rules on the registered hyphenated aliases. Unparseable hook input fails open. Human messages, attachment sends, and changes to already queued messages are outside this guard.
+Claude uses its broad PreToolUse matcher. Antigravity uses its opt-in matcher for T3 calls. Codex's existing matchers cover the underscore and direct aliases. Run `awb install` and trust the new hook entry to run all applicable rules on the registered hyphenated aliases. If upgrading from v0.2.65 with Codex hooks installed, the first install preserves the existing hook list and the next install appends the new entry. Unparseable hook input fails open. Human messages, attachment sends, and changes to already queued messages are outside this guard.
 
 ### Registered T3 schedules
 
