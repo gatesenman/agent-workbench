@@ -137,7 +137,8 @@ function threadObservationDenial(tool, input, workers, event) {
 }
 
 function outboundMessageBodies(tool, args, { agy, codex }) {
-  switch (tool) {
+  if (typeof tool !== "string") return [];
+  switch (tool.replace(/^mcp__t3_code_direct__/, "mcp__t3_code__")) {
     case "SendMessage":
       // Older Claude tool schemas use top-level content and reason fields.
       return agy || codex ? [] : [args?.message, args?.content, args?.summary, args?.message?.reason, args?.reason];
@@ -162,10 +163,12 @@ function hasWrappedEncodedRun(body) {
   let hexLength = 0;
   for (const line of body.split("\n")) {
     const row = line.trim();
-    if (row.length >= 60 && /^[A-Za-z0-9+/_-]+={0,2}$/.test(row)) {
+    const shortTail = base64Length > 0 && (row.endsWith("=") ? row.length % 4 === 0 : row.length % 4 !== 1);
+    if ((row.length >= 60 || shortTail) && /^[A-Za-z0-9+/_-]+={0,2}$/.test(row) &&
+        !/^[0-9a-f]{64}$/i.test(row)) {
       base64Length += row.length;
       if (base64Length > ENCODED_RUN_LIMIT) return true;
-      if (row.endsWith("=")) base64Length = 0;
+      if (row.length < 60 || row.endsWith("=")) base64Length = 0;
     } else {
       base64Length = 0;
     }
@@ -305,28 +308,6 @@ function readLegacySequence(directory, thread) {
   }
 }
 
-function nextSequence(stateDir, thread) {
-  const directory = path.join(stateDir, "wbmsg");
-  fs.mkdirSync(directory, { recursive: true });
-  const key = crypto.createHash("sha256").update(thread).digest("hex");
-  const counter = path.join(directory, key + ".seq");
-  return withLock(counter + ".lock", () => {
-    let text = "";
-    try {
-      text = fs.readFileSync(counter, "utf8").trim();
-    } catch (error) {
-      if (error.code !== "ENOENT") throw error;
-      text = readLegacySequence(directory, thread);
-    }
-    if (text && !/^[+-]?\d+$/.test(text)) throw new TypeError("invalid counter");
-    const value = Number(text || 0) + 1;
-    const temporary = `${counter}.${process.pid}.tmp`;
-    fs.writeFileSync(temporary, String(value));
-    fs.renameSync(temporary, counter);
-    return value;
-  });
-}
-
 const footerIdPrefix = (thread) => `${thread.slice(-8)}:`;
 
 function stampFooter(args, stateDir, defaultRequest = false) {
@@ -344,9 +325,29 @@ function stampFooter(args, stateDir, defaultRequest = false) {
   for (const [, key, value] of last[0].matchAll(FOOTER_FIELD)) fields[key] = value;
   const [environment, thread] = identity;
   const sent = new Date().toISOString().slice(0, 16) + "Z";
-  const footer = `-- WB_MSG from=${environment}/${thread} kind=${fields.kind ?? "decision"} sent=${sent} ` +
-    `id=${footerIdPrefix(thread)}${nextSequence(stateDir, thread)} re=${fields.re ?? "none"}`;
-  return { ...args, message: message.slice(0, last.index) + footer + message.slice(last.index + last[0].length) };
+  const directory = path.join(stateDir, "wbmsg");
+  fs.mkdirSync(directory, { recursive: true });
+  const key = crypto.createHash("sha256").update(thread).digest("hex");
+  const counter = path.join(directory, key + ".seq");
+  return withLock(counter + ".lock", () => {
+    let text = "";
+    try {
+      text = fs.readFileSync(counter, "utf8").trim();
+    } catch (error) {
+      if (error.code !== "ENOENT") throw error;
+      text = readLegacySequence(directory, thread);
+    }
+    if (text && !/^[+-]?\d+$/.test(text)) throw new TypeError("invalid counter");
+    const value = Number(text || 0) + 1;
+    const footer = `-- WB_MSG from=${environment}/${thread} kind=${fields.kind ?? "decision"} sent=${sent} ` +
+      `id=${footerIdPrefix(thread)}${value} re=${fields.re ?? "none"}`;
+    const stamped = message.slice(0, last.index) + footer + message.slice(last.index + last[0].length);
+    if (hasLargeOutboundMessage([stamped])) return false;
+    const temporary = `${counter}.${process.pid}.tmp`;
+    fs.writeFileSync(temporary, String(value));
+    fs.renameSync(temporary, counter);
+    return { ...args, message: stamped };
+  });
 }
 
 function finalFooter(message) {
@@ -2303,7 +2304,7 @@ async function main() {
     const normalizedTool = typeof tool === "string" ? tool.replaceAll("-", "_") : tool;
     const canonicalTool = codex && typeof normalizedTool === "string"
       ? normalizedTool.replace(/^mcp__t3_code_direct__/, "mcp__t3_code__") : normalizedTool;
-    if (hasLargeOutboundMessage(outboundMessageBodies(canonicalTool, args, { agy, codex }))) {
+    if (hasLargeOutboundMessage(outboundMessageBodies(normalizedTool, args, { agy, codex }))) {
       emitPreToolUse("deny", LARGE_MESSAGE_REASON, RULE.largeMessage, false);
       return;
     }
@@ -2471,7 +2472,8 @@ async function main() {
       const defaultRequest = mainLoop && !workerContext && target &&
         isManagerSendTarget(workers, event, args, target, caller);
       const stamped = stampFooter(args, workers ? path.dirname(workers) : null, defaultRequest);
-      if (stamped) emitUpdate(stamped, { message: stamped.message });
+      if (stamped === false) emitPreToolUse("deny", LARGE_MESSAGE_REASON, RULE.largeMessage, false);
+      else if (stamped) emitUpdate(stamped, { message: stamped.message });
       else if (agy) emitPreToolUse("allow");
       return;
     }
@@ -2483,7 +2485,8 @@ async function main() {
       const result = checkDelegation(workers, event, input, { stampRole: agy || mainLoop, requireTier: agy, codex, agy });
       if (result.decision) ({ decision, reason, rule } = result);
       else if (Object.keys(result).length) {
-        emitUpdate({ ...input, ...result }, result);
+        if (hasLargeOutboundMessage([result.task])) emitPreToolUse("deny", LARGE_MESSAGE_REASON, RULE.largeMessage, false);
+        else emitUpdate({ ...input, ...result }, result);
         return;
       }
     } else if (!decision && tool === "spawn_agent") {

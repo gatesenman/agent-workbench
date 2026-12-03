@@ -710,6 +710,25 @@ describe("policy hook", () => {
     assert.equal(send("Hi.\n\n-- WB_MSG from=a/b kind=request id=x:1 re=none", env), null);
   });
 
+  test("thread send checks the final footer size before advancing the sequence", () => {
+    const env = t3Env();
+    const thread = env.T3CODE_THREAD_ID;
+    const rawFooter = "\n\n-- WB_MSG kind=result";
+    const stampedFooter = `\n\n-- WB_MSG from=env-1/${thread} kind=result sent=2000-01-01T00:00Z id=74859825:1 re=none`;
+    const limit = 16 * 1024;
+    const body = "a ".repeat(limit / 2).slice(0, limit - stampedFooter.length);
+    const oversized = send(body + "a" + rawFooter, env);
+    assert.equal(oversized.permissionDecision, "deny");
+    assert.match(oversized.permissionDecisionReason, /Body limit 16 KiB/);
+    assert.equal(oversized.updatedInput, undefined);
+    assert.equal(fs.existsSync(counterPath(thread)), false);
+
+    const exact = send(body + rawFooter, env);
+    assert.equal(Buffer.byteLength(exact.updatedInput.message, "utf8"), limit);
+    assert.match(exact.updatedInput.message, /id=74859825:1 re=none$/);
+    assert.equal(fs.readFileSync(counterPath(thread), "utf8"), "1");
+  });
+
   test("thread send seeds a hashed counter from a regular legacy file", (t) => {
     const thread = "5f9a6b10-be25-429c-abb6-1ebd74859825";
     const env = t3Env(thread);
@@ -1654,6 +1673,24 @@ describe("policy hook", () => {
       assert.equal(denied.permissionDecision, "deny");
       assert.equal(denied.updatedInput, undefined);
     }
+  });
+
+  test("delegate_task checks the final Worker brief size", () => {
+    const delegate = (task) => invoke(JSON.stringify({ tool_name: "mcp__t3_code__delegate_task",
+      session_id: "stamp-size-session", tool_input: { task, target: { model: "gpt-6-luna" } },
+    }));
+    const stamp = "Role: Worker\n";
+    const limit = 16 * 1024;
+    const task = "a ".repeat(limit / 2).slice(0, limit - stamp.length);
+    const oversized = delegate(task + "a");
+    assert.equal(oversized.permissionDecision, "deny");
+    assert.match(oversized.permissionDecisionReason, /Body limit 16 KiB/);
+    assert.equal(oversized.updatedInput, undefined);
+
+    const exact = delegate(task).updatedInput.task;
+    assert.equal(exact, stamp + task);
+    assert.equal(Buffer.byteLength(exact, "utf8"), limit);
+    assert.equal(delegate(exact), null, "already stamped brief at the exact limit");
   });
 
   test("delegate_task matches provider tiers only by exact provider and model", () => {
@@ -3227,6 +3264,10 @@ describe("policy hook", () => {
         assert.equal(call("codex", name, args("A".repeat(1025)), prefix + name), denial, prefix + name);
       }
     }
+    for (const [name, args] of bodies.filter(([name]) => name === "delegate_task" || name === "schedule_task")) {
+      const direct = `mcp__t3_code_direct__${name}`;
+      assert.equal(call("claude", name, args("A".repeat(1025)), direct), denial, direct);
+    }
     assert.equal(call("antigravity", "t3_thread_send", { message: "A".repeat(1025) }, "t3_thread_send"), denial);
 
     const nativeSend = (args) => call("claude", "SendMessage", args, "SendMessage");
@@ -3258,8 +3299,13 @@ describe("policy hook", () => {
     assert.equal(send(wrap(base64)), null, "wrapped Base64 at 1 KiB");
     const paddedBase64 = Buffer.alloc(785, 0x61).toString("base64");
     assert.equal(send(`Fixture:\n${wrap(paddedBase64)}`), denial, "wrapped Base64 with a padded 60-character final row");
+    const shortTailBase64 = "QUJD".repeat(256) + "QQ==";
+    assert.equal(send(wrap(shortTailBase64)), denial, "wrapped Base64 with a padded 40-character final row");
+    assert.equal(send(wrap("a_8-".repeat(257))), denial, "wrapped Base64URL with an unpadded 40-character final row");
     const commitShas = Array.from({ length: 40 }, (_, index) => index.toString(16).padStart(40, "a"));
     assert.equal(send(commitShas.join("\n")), null, "40 commit SHAs on separate lines");
+    const sha256Digests = Array.from({ length: 17 }, (_, index) => createHash("sha256").update(`fixture ${index}`).digest("hex"));
+    assert.equal(send(sha256Digests.join("\n")), null, "bare SHA-256 digests on separate lines");
     const hexRow = "de ad be ef 00 12 34 56  78 9a bc de f0 12 34 56";
     assert.equal(send(Array(32).fill(hexRow).join("\n")), null, "spaced hex at 1 KiB");
     assert.equal(send(`Fixture:\n${Array(33).fill(hexRow).join("\n")}`), denial, "spaced hex across rows");
