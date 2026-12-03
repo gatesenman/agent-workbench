@@ -980,17 +980,21 @@ describe("policy hook", () => {
     }), env);
 
     prompt("manager-observation");
+    const observationInput = (tool) => tool.includes("thread_list")
+      ? { limit: 25, settled: false, statuses: ["running"] }
+      : tool.includes("thread_read") ? { limit: 20, runLimit: 3 }
+        : { view: "activity" };
     for (const tool of [
       "mcp__t3-code__t3_thread_list", "mcp__t3_code__t3_thread_list",
       "mcp__t3-code__t3_thread_read", "mcp__t3_code__t3_thread_search",
       "mcp__t3_code__t3_environment_links",
       "mcp__t3-code__t3_thread_read",
-    ]) assert.equal(call("manager-observation", tool, { view: "activity" }), null, tool);
+    ]) assert.equal(call("manager-observation", tool, observationInput(tool)), null, tool);
     for (let index = 0; index < 5; index++) assert.equal(call("manager-observation", "Read"), null);
     for (const tool of [
       "mcp__t3-code__t3_thread_list", "mcp__t3_code__t3_thread_read",
       "mcp__t3_code__t3_thread_search", "mcp__t3-code__t3_environment_links",
-    ]) assert.equal(call("manager-observation", tool), null, tool);
+    ]) assert.equal(call("manager-observation", tool, observationInput(tool)), null, tool);
     const sixth = call("manager-observation", "Read");
     assert.equal(sixth.permissionDecision, "deny");
     assert.match(sixth.permissionDecisionReason, /sixth counted work call \(Read\)/);
@@ -1011,6 +1015,68 @@ describe("policy hook", () => {
     ]) assert.equal(call("manager-observation-actions", tool, input), null, tool);
     assert.equal(call("manager-observation-actions", "Edit", { file_path: "/tmp/file" }).permissionDecision, "deny");
     assert.equal(call("manager-observation-actions", "Bash", { command: "touch file" }).permissionDecision, "deny");
+  });
+
+  test("thread list and read calls require bounded, scoped arguments for Managers and Workers", () => {
+    const call = (role, tool_name, tool_input) => invoke(JSON.stringify({
+      hook_event_name: "PreToolUse", session_id: `thread-limits-${role}`, ...(role === "worker" ? { agent_id: "worker" } : {}),
+      tool_name, tool_input,
+    }));
+    for (const role of ["manager", "worker"]) {
+      const list = (input, alias = "mcp__t3-code__t3_thread_list") => call(role, alias, input);
+      const read = (input, alias = "mcp__t3_code__t3_thread_read") => call(role, alias, input);
+      assert.equal(list({ limit: 25, statuses: ["running"] }), null);
+      assert.equal(list({ limit: 25, settled: false, allProjects: true, statuses: ["completed"] }), null);
+      assert.equal(list({ limit: 25, settled: false, allProjects: true, titleContains: "incident" }), null);
+      assert.equal(list({ limit: 25, settled: false, includeSubagents: true, projectId: "project" }), null);
+      assert.equal(read({ limit: 20 }), null);
+      assert.equal(read({ limit: 20, runLimit: 3 }), null);
+      assert.equal(read({ limit: 20, runLimit: 3 }, "mcp__t3-code__t3_thread_read"), null);
+
+      for (const [input, field] of [[{ limit: 0, settled: false }, "limit"], [{ limit: 26, settled: false }, "limit"],
+        [{ limit: 1 }, "settled"], [{ limit: 1, statuses: [""] }, "statuses"],
+        [{ limit: 1, settled: false, allProjects: true }, "titleContains"],
+        [{ limit: 1, settled: false, allProjects: true, titleContains: " " }, "titleContains"],
+        [{ limit: 1, settled: false, includeSubagents: true }, "projectId"],
+        [{ limit: 1, settled: false, includeSubagents: true, projectId: " " }, "projectId"], [{ limit: 20.5 }, "limit"]]) {
+        const result = list(input);
+        assert.equal(result.permissionDecision, "deny");
+        assert.match(result.permissionDecisionReason, new RegExp(field));
+        assert.equal(result.permissionDecisionReason.split("\n").length, 1);
+      }
+      assert.equal(read({ limit: 20, runLimit: 3 }), null);
+      const excessiveRunLimit = read({ limit: 20, runLimit: 4 });
+      assert.equal(excessiveRunLimit.permissionDecision, "deny");
+      assert.match(excessiveRunLimit.permissionDecisionReason, /runLimit.*3/);
+      const excessiveLimit = read({ limit: 21 });
+      assert.equal(excessiveLimit.permissionDecision, "deny");
+      assert.match(excessiveLimit.permissionDecisionReason, /limit.*20/);
+    }
+  });
+
+  test("thread observation overrides lower caps and malformed data cannot raise them", () => {
+    const configured = JSON.parse(fs.readFileSync(workers, "utf8"));
+    configured.base.policy.thread_limits = { list_limit: 8, read_limit: 10, run_limit: 2 };
+    configured.profiles.codex.policy.thread_limits = { list_limit: 8, read_limit: 10, run_limit: 2 };
+    fs.writeFileSync(workers, JSON.stringify(configured));
+    const call = (tool_name, tool_input) => invoke(JSON.stringify({
+      hook_event_name: "PreToolUse", session_id: "thread-limit-override", tool_name, tool_input,
+    }));
+    const list = call("mcp__t3_code__t3_thread_list", { limit: 9, settled: false });
+    assert.equal(list.permissionDecision, "deny");
+    assert.match(list.permissionDecisionReason, /at most 8/);
+    const read = call("mcp__t3_code__t3_thread_read", { limit: 10, runLimit: 3 });
+    assert.equal(read.permissionDecision, "deny");
+    assert.match(read.permissionDecisionReason, /at most 2/);
+  });
+
+  test("Codex Worker events run the shared thread observation gate", () => {
+    const result = run(JSON.stringify({ hook_event_name: "PreToolUse", session_id: "codex-thread-worker", agent_type: "worker",
+      tool_name: "mcp__t3_code__t3_thread_list", tool_input: { limit: 26, settled: false } }),
+    { args: ["--host", "codex", "--workers", workers] });
+    const decision = JSON.parse(result.stdout).hookSpecificOutput;
+    assert.equal(decision.permissionDecision, "deny");
+    assert.match(decision.permissionDecisionReason, /at most 25/);
   });
 
   test("Manager cleanup and browser list calls stay available after the five counted calls", () => {
@@ -2293,6 +2359,15 @@ describe("policy hook", () => {
           providerInstanceId, modelSelection: { model } }));
       }
       db.close();
+    });
+
+    test("thread observation bounds apply to enrolled Managers and Workers", () => {
+      const managerDenied = antigravity(call("t3_thread_list", { limit: 26, settled: false }), env);
+      assert.equal(managerDenied.decision, "deny");
+      assert.match(managerDenied.reason, /at most 25/);
+      const workerDenied = antigravity(call("t3_thread_read", { limit: 21 }), { ...env, T3CODE_THREAD_ID: child });
+      assert.equal(workerDenied.decision, "deny");
+      assert.match(workerDenied.reason, /at most 20/);
     });
 
     test("only enrolled top-level T3 threads have the Manager role", () => {
