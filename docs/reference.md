@@ -438,6 +438,34 @@ Workers use a [report checklist](../skills/orchestrate-harnesses/references/work
 
 The [Worker dispatch and hand-back contract](../skills/orchestrate-harnesses/references/manager.md#worker-dispatch-and-hand-back-contract) keeps attempt bookkeeping out of Worker briefs and replies. Record it locally after `delegate_task` returns with `awb pilot dispatch` and `awb pilot handback`; see [Pilot telemetry commands](#pilot-telemetry-commands).
 
+### Private file transfers
+
+`awb share` transfers files on Linux and macOS using Node.js. Use the standalone `awb` or `agent-workbench` command from the `@onsager/awb` npm package, or either launcher installed by Workbench setup. The npm command also works without installed Workbench skills. Run `awb help share` for usage.
+
+Each host needs an owner-controlled `~/.config/agent-workbench` directory with mode `0700` and a regular `share.json` with mode `0600`. Both must belong to the CLI user. Place the file directly in the directory and keep both free of symlinks. Set the four JSON strings `endpoint` (the account's HTTPS R2 S3 origin, without a path), `bucket` (a private R2 bucket), `accessKeyId`, and `secretAccessKey`. Use credentials scoped to the bucket and keep the file out of source control. SigV4 uses region `auto` and service `s3`.
+
+In a shell covered by the Workbench hook, Managers and Workers with write access use the fixed staging directory for both uploads and downloads. Run these setup commands in your own shell. Keep the staging directory and its subdirectories under your control.
+
+```sh
+mkdir -p -m 700 "$HOME/.local/share/agent-workbench/share"
+cd "$HOME/.local/share/agent-workbench/share"
+```
+
+Run each transfer as a standalone `awb share put|get` or `agent-workbench share put|get` command, with the bare program name and with any options after the operation. Use a literal relative path from the shell working directory or spell out the absolute path. With `--out` omitted, run the download from within the staging directory.
+
+```sh
+awb share put 'report.pdf'
+awb share get '<id>' --out 'received-report.pdf'
+```
+
+Aliases and variables can hide the launcher from this check. The Codex read-only sandbox and Claude read-only profiles enforce their own access rules.
+The hook errs on the side of denial. An ordinary command such as `ls awb share put` can be denied when its arguments look like a transfer.
+
+Put uploads up to 50,000,000 bytes and prints one JSON object with `id`, `url`, `sha256`, and `size`. Passing the URL as a command argument makes it visible in command activity. Prefer the opaque ID when both hosts are configured for the same bucket.
+The printed presigned URL is a bearer link valid for 15 minutes. Share it only with the intended recipient through T3 or agent messages and keep it out of public issues and PRs.
+
+Get verifies the SHA-256 stored in the object's R2 metadata to detect corruption and prints `id`, `path`, `sha256`, and `size`. Anyone with bucket write access controls both the object bytes and its metadata. The target is a new private file, with the ID as the filename in the current directory when `--out` is omitted. Use an existing, trusted destination directory. The bucket's lifecycle controls object retention. A 30-day expiry comes from a bucket lifecycle rule administered by the operator.
+
 ### Pilot telemetry commands
 
 `awb pilot dispatch` and `awb pilot handback` append one JSONL event to `~/.local/state/agent-workbench/pilot-events.jsonl` (or the selected `--home` state directory). The installed `awb` and `agent-workbench` launchers support both commands.
