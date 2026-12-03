@@ -45,6 +45,15 @@ const RULE = {
   threadObservation: "thread-observation",
 };
 const THREAD_LIMIT_MAXIMA = { list_limit: 25, read_limit: 20, run_limit: 3 };
+const PR_WATCH_STATUS_RULE = {
+  id: "pr-watch-status",
+  reason: "Watch only PRs waiting on checks or reviews; mark ready / rebase first.",
+  blocked: [
+    { state: "CLOSED" },
+    { state: "OPEN", isDraft: true, until: "merged" },
+    { state: "OPEN", mergeable: "CONFLICTING" },
+  ],
+};
 const T3_MODEL = "Set target.model (and effort in target.options) for the Worker tier you chose " +
   "before dispatching with delegate_task.";
 const READ_ONLY_STAMP = "This Worker is read-only: no file writes or edits (including write_file and edit_file), commits, pushes, PRs, or other state changes. " +
@@ -1232,6 +1241,50 @@ function hasPrWatchTarget(input) {
     } catch {}
   }
   return false;
+}
+
+const PR_REPOSITORY = /^[a-z\d][a-z\d-]{0,38}\/(?!\.{1,2}$)[a-z\d_.-]{1,100}$/i;
+const GITHUB_PR_URL = /^https:\/\/github\.com\/([^/]+\/[^/]+)\/pull\/([1-9]\d*)\/?$/i;
+const PR_STATUS_FIELDS = "state,isDraft,mergeable";
+
+function matchesPrWatchStatusRule(input) {
+  try {
+    // The watch schema routes any supplied environmentId through a linked environment.
+    if (!isDict(input) || input.environmentId !== undefined ||
+        (input.until !== undefined && !["checks", "merged"].includes(input.until))) return false;
+    if (input.threadId !== undefined && (typeof input.threadId !== "string" || !input.threadId.trim())) return false;
+    const host = typeof input.host === "string" ? input.host.trim().toLowerCase() : input.host;
+    if (host !== undefined && host !== "github.com") return false;
+
+    let repository = typeof input.repository === "string" ? input.repository.trim() : undefined;
+    let number = input.number;
+    if (input.repository !== undefined && !PR_REPOSITORY.test(repository ?? "")) return false;
+    if (number !== undefined && (!Number.isSafeInteger(number) || number <= 0)) return false;
+    if (input.url !== undefined) {
+      const match = typeof input.url === "string" && GITHUB_PR_URL.exec(input.url.trim());
+      if (!match) return false;
+      repository = match[1];
+      number = Number(match[2]);
+    }
+    if (!PR_REPOSITORY.test(repository ?? "") || !Number.isSafeInteger(number) || number <= 0) return false;
+
+    // When the caller omits the host, assume GitHub without inspecting the target thread's project.
+    const result = spawnSync("gh", ["pr", "view", String(number), "--repo", `github.com/${repository}`,
+      "--json", PR_STATUS_FIELDS], {
+      encoding: "utf8", timeout: 3000, killSignal: "SIGKILL", maxBuffer: 16 * 1024,
+      env: { ...process.env, GH_PROMPT_DISABLED: "1" },
+    });
+    if (result.status !== 0) return false;
+    const status = JSON.parse(result.stdout);
+    if (!isDict(status) || !["OPEN", "CLOSED", "MERGED"].includes(status.state) ||
+        typeof status.isDraft !== "boolean" || !["MERGEABLE", "CONFLICTING", "UNKNOWN"].includes(status.mergeable)) return false;
+    // A new watch defaults to checks. Without an explicit until, the hook cannot infer a merge watch.
+    const observed = { ...status, until: input.until };
+    return PR_WATCH_STATUS_RULE.blocked.some((match) =>
+      Object.entries(match).every(([field, value]) => observed[field] === value));
+  } catch {
+    return false;
+  }
 }
 
 // Full-access sessions accept "ask" without showing a prompt, so an approval-gated dispatch is denied
@@ -2423,6 +2476,10 @@ async function main() {
       [decision, reason, rule] = ["deny", "Workers cannot create automation or initiate new watches. Use the current Manager thread for follow-up work.", RULE.workerAutomation];
     } else if (codex && !codexManager && !event.agent_id && (isPrWatch || isLocalAutomation)) {
       [decision, reason, rule] = ["deny", "Codex hook events do not expose reliable standalone Manager/Worker role metadata; ambiguous automation creation is denied here.", RULE.unknownAutomation];
+    }
+    if (!decision && isPrWatch && matchesPrWatchStatusRule(args)) {
+      emitPreToolUse("deny", PR_WATCH_STATUS_RULE.reason, PR_WATCH_STATUS_RULE.id);
+      return;
     }
     if (!decision && mainLoop && !managerState.worker && !workApproved() && typeof tool === "string" &&
         !isStartupSkillRead(tool, args, typeof event.cwd === "string" && event.cwd ? event.cwd : process.cwd(), host) &&
