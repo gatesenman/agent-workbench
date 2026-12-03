@@ -18,6 +18,7 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const HOOK = path.join(ROOT, "skills/orchestrate-harnesses/scripts/policy-hook");
 const WORKERS = path.join(ROOT, "skills/orchestrate-harnesses/workers.yml");
 const NEUTRAL_OVERRIDE = path.join(ROOT, "tests/fixtures/neutral-workers.yml");
+const CALLER_BODY_LIMIT = 15_872;
 const temporaries = [];
 
 const tmp = () => {
@@ -710,22 +711,21 @@ describe("policy hook", () => {
     assert.equal(send("Hi.\n\n-- WB_MSG from=a/b kind=request id=x:1 re=none", env), null);
   });
 
-  test("thread send checks the final footer size before advancing the sequence", () => {
+  test("thread send checks the caller body before stamping a standard footer", () => {
     const env = t3Env();
     const thread = env.T3CODE_THREAD_ID;
     const rawFooter = "\n\n-- WB_MSG kind=result";
-    const stampedFooter = `\n\n-- WB_MSG from=env-1/${thread} kind=result sent=2000-01-01T00:00Z id=74859825:1 re=none`;
-    const limit = 16 * 1024;
-    const body = "a ".repeat(limit / 2).slice(0, limit - stampedFooter.length);
+    const body = "a ".repeat(CALLER_BODY_LIMIT / 2).slice(0, CALLER_BODY_LIMIT - rawFooter.length);
+    const message = body + rawFooter;
     const oversized = send(body + "a" + rawFooter, env);
     assert.equal(oversized.permissionDecision, "deny");
-    assert.match(oversized.permissionDecisionReason, /Body limit 16 KiB/);
+    assert.match(oversized.permissionDecisionReason, /Body limit 15\.5 KiB/);
     assert.equal(oversized.updatedInput, undefined);
-    assert.equal(fs.existsSync(counterPath(thread)), false);
+    assert.equal(fs.existsSync(path.dirname(counterPath(thread))), false);
 
-    const exact = send(body + rawFooter, env);
-    assert.equal(Buffer.byteLength(exact.updatedInput.message, "utf8"), limit);
-    assert.match(exact.updatedInput.message, /id=74859825:1 re=none$/);
+    const stamped = send(message, env).updatedInput.message;
+    assert.ok(Buffer.byteLength(stamped, "utf8") - Buffer.byteLength(message, "utf8") <= 512);
+    assert.match(stamped, /id=74859825:1 re=none$/);
     assert.equal(fs.readFileSync(counterPath(thread), "utf8"), "1");
   });
 
@@ -1675,22 +1675,23 @@ describe("policy hook", () => {
     }
   });
 
-  test("delegate_task checks the final Worker brief size", () => {
-    const delegate = (task) => invoke(JSON.stringify({ tool_name: "mcp__t3_code__delegate_task",
-      session_id: "stamp-size-session", tool_input: { task, target: { model: "gpt-6-luna" } },
-    }));
-    const stamp = "Role: Worker\n";
-    const limit = 16 * 1024;
-    const task = "a ".repeat(limit / 2).slice(0, limit - stamp.length);
+  test("Claude direct delegate checks the caller brief before counting work or adding the default stamp", () => {
+    const session = "stamp-size-session";
+    browserPrompt(session, "Delegate the implementation.");
+    const delegate = (task) => browserCall(session, "mcp__t3-code-direct__delegate_task", {
+      task, target: { model: "gpt-6-luna" },
+    });
+    const task = "a ".repeat(CALLER_BODY_LIMIT / 2);
     const oversized = delegate(task + "a");
     assert.equal(oversized.permissionDecision, "deny");
-    assert.match(oversized.permissionDecisionReason, /Body limit 16 KiB/);
+    assert.match(oversized.permissionDecisionReason, /Body limit 15\.5 KiB/);
     assert.equal(oversized.updatedInput, undefined);
 
     const exact = delegate(task).updatedInput.task;
-    assert.equal(exact, stamp + task);
-    assert.equal(Buffer.byteLength(exact, "utf8"), limit);
-    assert.equal(delegate(exact), null, "already stamped brief at the exact limit");
+    assert.equal(exact, `Role: Worker\n${task}`);
+    assert.ok(Buffer.byteLength(exact, "utf8") - Buffer.byteLength(task, "utf8") <= 512);
+    for (let i = 0; i < 4; i++) assert.equal(browserCall(session, "Read"), null);
+    assert.match(browserCall(session, "Read").permissionDecisionReason, /sixth counted work call/);
   });
 
   test("delegate_task matches provider tiers only by exact provider and model", () => {
@@ -3224,7 +3225,10 @@ describe("policy hook", () => {
   });
 
   test("outbound T3 message bodies enforce UTF-8 and encoded-run limits on every hook adapter", () => {
-    const denial = "Large or binary content isn't sent in messages. Body limit 16 KiB; no encoded run over 1 KiB. For text, shorten or summarize. Same host: attach with t3_attachment_prepare_upload + t3_thread_send_attachments. Cross host: `awb share put <file>`. Repo files: send path + commit + sha256.";
+    const denial = "Large or binary content isn't sent in messages. Body limit 15.5 KiB; no encoded run over 1 KiB. For text, shorten or summarize. Same host: attach with t3_attachment_prepare_upload + t3_thread_send_attachments. Cross host: `awb share put <file>`. Repo files: send path + commit + sha256.";
+    const atLimit = "a ".repeat(CALLER_BODY_LIMIT / 2);
+    const multibyteAtLimit = "é".repeat(CALLER_BODY_LIMIT / 2);
+    const oversized = atLimit + "a";
     const toolNames = {
       claude: (name) => `mcp__t3-code__${name}`,
       codex: (name) => `mcp__t3_code_direct__${name}`,
@@ -3252,11 +3256,11 @@ describe("policy hook", () => {
     ];
     for (const host of Object.keys(toolNames)) {
       for (const [name, args] of bodies) {
-        assert.equal(call(host, name, args("x".repeat(16 * 1024 + 1))), denial, `${host} ${name} size`);
+        assert.equal(call(host, name, args(oversized)), denial, `${host} ${name} size`);
       }
       assert.equal(call(host, "create_threads", { threads: [
         { prompt: "Inspect the repository.", target: { environmentId: "env", projectId: "project", model: "gpt-6-luna" } },
-        { prompt: "x".repeat(16 * 1024 + 1), target: { environmentId: "env", projectId: "project", model: "gpt-6-luna" } },
+        { prompt: oversized, target: { environmentId: "env", projectId: "project", model: "gpt-6-luna" } },
       ] }), denial, `${host} mixed batch`);
     }
     for (const prefix of ["mcp__t3_code__", "mcp__t3-code__"]) {
@@ -3272,7 +3276,7 @@ describe("policy hook", () => {
 
     const nativeSend = (args) => call("claude", "SendMessage", args, "SendMessage");
     assert.equal(nativeSend({ to: "worker", message: "A".repeat(1025), summary: "Short preview" }), denial);
-    assert.equal(nativeSend({ to: "worker", message: "é".repeat(8193) }), denial);
+    assert.equal(nativeSend({ to: "worker", message: multibyteAtLimit + "a" }), denial);
     assert.equal(nativeSend({ to: "worker", message: "Review the change.", summary: "A".repeat(1025) }), denial);
     assert.equal(nativeSend({ to: "worker", message: { type: "shutdown_request", reason: "A".repeat(1025) } }), denial);
     assert.equal(nativeSend({ type: "message", recipient: "worker", content: "A".repeat(1025) }), denial);
@@ -3280,9 +3284,9 @@ describe("policy hook", () => {
     assert.equal(nativeSend({ to: "worker", message: "Review the change.", summary: "Review request" }), null);
 
     const send = (body, host = "claude") => call(host, "t3_thread_send", { message: body });
-    assert.equal(send("a ".repeat(8 * 1024)), null, "exact 16 KiB body");
-    assert.equal(send("é".repeat(8 * 1024)), null, "exact 16 KiB UTF-8 body");
-    assert.equal(send("é".repeat(8 * 1024 + 1)), denial, "UTF-8 byte overflow");
+    assert.equal(send(atLimit), null, "exact 15872-byte body");
+    assert.equal(send(multibyteAtLimit), null, "exact 15872-byte UTF-8 body");
+    assert.equal(send(multibyteAtLimit + "a"), denial, "15873-byte UTF-8 body");
     assert.equal(send("A".repeat(1024)), null, "exact Base64 run");
     assert.equal(send("A".repeat(1025)), denial, "Base64 run overflow");
     assert.equal(send("A".repeat(1022) + "=="), null, "exact Base64 run with padding");
@@ -3302,6 +3306,10 @@ describe("policy hook", () => {
     const shortTailBase64 = "QUJD".repeat(256) + "QQ==";
     assert.equal(send(wrap(shortTailBase64)), denial, "wrapped Base64 with a padded 40-character final row");
     assert.equal(send(wrap("a_8-".repeat(257))), denial, "wrapped Base64URL with an unpadded 40-character final row");
+    assert.equal(send(`${wrap(base64)}\n_`), denial, "wrapped Base64URL counts a one-character tail");
+    assert.equal(send(`${wrap(base64)}\nQ==`), denial, "wrapped Base64 counts a padded tail of any alignment");
+    assert.equal(send(`${wrap(base64.slice(0, 13 * 76))}\n${"A".repeat(36)}\nA`), null,
+      "a short row ends the run after counting toward the exact limit");
     const commitShas = Array.from({ length: 40 }, (_, index) => index.toString(16).padStart(40, "a"));
     assert.equal(send(commitShas.join("\n")), null, "40 commit SHAs on separate lines");
     const sha256Digests = Array.from({ length: 17 }, (_, index) => createHash("sha256").update(`fixture ${index}`).digest("hex"));
@@ -3312,7 +3320,7 @@ describe("policy hook", () => {
     const hexDump = Array.from({ length: 33 }, (_, index) =>
       `${(index * 16).toString(16).padStart(8, "0")}  ${hexRow}  |................|`).join("\n");
     assert.equal(send(hexDump), denial, "hexdump rows with offsets and text gutters");
-    assert.equal(send("Review this change. ".repeat(700)), null, "ordinary long brief under 16 KiB");
+    assert.equal(send("Review this change. ".repeat(700)), null, "ordinary long brief under 15.5 KiB");
     const brief = [
       "Review the policy hook and the installer registration.",
       "Scope the change to the outbound message guard.",
@@ -4360,9 +4368,11 @@ describe("policy hook", () => {
       }
       const manager = sendTool("manager", "mcp__t3_code_direct__t3_thread_send", "codex-manager");
       for (const mode of [undefined, "auto", "steer"]) assertSendAllowed(manager(sendInput(sendPeer, mode)), mode);
-      const defaulted = manager({ threadId: sendPeer, message: "Please review this decision." });
+      const message = "Please review this decision.";
+      const defaulted = manager({ threadId: sendPeer, message });
       assert.match(defaulted.updatedInput.message,
         /^Please review this decision\.\n\n-- WB_MSG from=env-1\/codex-manager kind=request sent=\d{4}-\d\d-\d\dT\d\d:\d\dZ id=-manager:\d+ re=none$/);
+      assert.ok(Buffer.byteLength(defaulted.updatedInput.message, "utf8") - Buffer.byteLength(message, "utf8") <= 512);
       const unrelated = manager({ threadId: "unregistered-target", message: "Plain message." });
       assert.equal(unrelated?.updatedInput, undefined);
       const workerWithoutFooter = workers[0]({ threadId: sendPeer, mode: "queue", message: "Please review this." });

@@ -147,7 +147,7 @@ Without `--json`, the command prints the target and message as plain text. The `
 
 ### Outbound message limits
 
-The policy hook limits each matched outbound body to 16 KiB of UTF-8 for all roles. It denies contiguous Base64, Base64URL, and `data:` URI runs over 1 KiB. It also counts encoded characters across consecutive rows of Base64 tokens or space-separated hex bytes, including `hexdump -C` rows. Exactly-at-limit bodies and runs are allowed.
+The policy hook limits caller text in each matched outbound body to 15.5 KiB of UTF-8 for all roles, leaving room for standard hook stamps. Custom tier stamps are outside the count. It denies contiguous Base64, Base64URL, and `data:` URI runs over 1 KiB. It also counts encoded characters across consecutive rows of Base64 tokens or space-separated hex bytes, including `hexdump -C` rows. Exactly-at-limit bodies and runs are allowed.
 
 Matched fields are `t3_thread_send.message`, `t3_thread_launch.message`, `delegate_task.task`, `schedule_task.prompt`, each `create_threads.threads[].prompt`, and native Claude `SendMessage` text and preview fields. One oversized prompt denies the entire `create_threads` call. `t3_thread_configure` has no free-form message field and stays outside this guard.
 

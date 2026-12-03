@@ -45,9 +45,9 @@ const RULE = {
   largeMessage: "large-message",
 };
 const THREAD_LIMIT_MAXIMA = { list_limit: 25, read_limit: 20, run_limit: 3 };
-const OUTBOUND_MESSAGE_LIMIT = 16 * 1024;
+const OUTBOUND_MESSAGE_LIMIT = 16 * 1024 - 512;
 const ENCODED_RUN_LIMIT = 1024;
-const LARGE_MESSAGE_REASON = "Large or binary content isn't sent in messages. Body limit 16 KiB; no encoded run over 1 KiB. For text, shorten or summarize. Same host: attach with t3_attachment_prepare_upload + t3_thread_send_attachments. Cross host: `awb share put <file>`. Repo files: send path + commit + sha256.";
+const LARGE_MESSAGE_REASON = "Large or binary content isn't sent in messages. Body limit 15.5 KiB; no encoded run over 1 KiB. For text, shorten or summarize. Same host: attach with t3_attachment_prepare_upload + t3_thread_send_attachments. Cross host: `awb share put <file>`. Repo files: send path + commit + sha256.";
 const T3_MODEL = "Set target.model (and effort in target.options) for the Worker tier you chose " +
   "before dispatching with delegate_task.";
 const READ_ONLY_STAMP = "This Worker is read-only: no file writes or edits (including write_file and edit_file), commits, pushes, PRs, or other state changes. " +
@@ -163,8 +163,7 @@ function hasWrappedEncodedRun(body) {
   let hexLength = 0;
   for (const line of body.split("\n")) {
     const row = line.trim();
-    const shortTail = base64Length > 0 && (row.endsWith("=") ? row.length % 4 === 0 : row.length % 4 !== 1);
-    if ((row.length >= 60 || shortTail) && /^[A-Za-z0-9+/_-]+={0,2}$/.test(row) &&
+    if ((row.length >= 60 || base64Length > 0) && /^[A-Za-z0-9+/_-]+={0,2}$/.test(row) &&
         !/^[0-9a-f]{64}$/i.test(row)) {
       base64Length += row.length;
       if (base64Length > ENCODED_RUN_LIMIT) return true;
@@ -308,6 +307,28 @@ function readLegacySequence(directory, thread) {
   }
 }
 
+function nextSequence(stateDir, thread) {
+  const directory = path.join(stateDir, "wbmsg");
+  fs.mkdirSync(directory, { recursive: true });
+  const key = crypto.createHash("sha256").update(thread).digest("hex");
+  const counter = path.join(directory, key + ".seq");
+  return withLock(counter + ".lock", () => {
+    let text = "";
+    try {
+      text = fs.readFileSync(counter, "utf8").trim();
+    } catch (error) {
+      if (error.code !== "ENOENT") throw error;
+      text = readLegacySequence(directory, thread);
+    }
+    if (text && !/^[+-]?\d+$/.test(text)) throw new TypeError("invalid counter");
+    const value = Number(text || 0) + 1;
+    const temporary = `${counter}.${process.pid}.tmp`;
+    fs.writeFileSync(temporary, String(value));
+    fs.renameSync(temporary, counter);
+    return value;
+  });
+}
+
 const footerIdPrefix = (thread) => `${thread.slice(-8)}:`;
 
 function stampFooter(args, stateDir, defaultRequest = false) {
@@ -325,29 +346,9 @@ function stampFooter(args, stateDir, defaultRequest = false) {
   for (const [, key, value] of last[0].matchAll(FOOTER_FIELD)) fields[key] = value;
   const [environment, thread] = identity;
   const sent = new Date().toISOString().slice(0, 16) + "Z";
-  const directory = path.join(stateDir, "wbmsg");
-  fs.mkdirSync(directory, { recursive: true });
-  const key = crypto.createHash("sha256").update(thread).digest("hex");
-  const counter = path.join(directory, key + ".seq");
-  return withLock(counter + ".lock", () => {
-    let text = "";
-    try {
-      text = fs.readFileSync(counter, "utf8").trim();
-    } catch (error) {
-      if (error.code !== "ENOENT") throw error;
-      text = readLegacySequence(directory, thread);
-    }
-    if (text && !/^[+-]?\d+$/.test(text)) throw new TypeError("invalid counter");
-    const value = Number(text || 0) + 1;
-    const footer = `-- WB_MSG from=${environment}/${thread} kind=${fields.kind ?? "decision"} sent=${sent} ` +
-      `id=${footerIdPrefix(thread)}${value} re=${fields.re ?? "none"}`;
-    const stamped = message.slice(0, last.index) + footer + message.slice(last.index + last[0].length);
-    if (hasLargeOutboundMessage([stamped])) return false;
-    const temporary = `${counter}.${process.pid}.tmp`;
-    fs.writeFileSync(temporary, String(value));
-    fs.renameSync(temporary, counter);
-    return { ...args, message: stamped };
-  });
+  const footer = `-- WB_MSG from=${environment}/${thread} kind=${fields.kind ?? "decision"} sent=${sent} ` +
+    `id=${footerIdPrefix(thread)}${nextSequence(stateDir, thread)} re=${fields.re ?? "none"}`;
+  return { ...args, message: message.slice(0, last.index) + footer + message.slice(last.index + last[0].length) };
 }
 
 function finalFooter(message) {
@@ -2472,8 +2473,7 @@ async function main() {
       const defaultRequest = mainLoop && !workerContext && target &&
         isManagerSendTarget(workers, event, args, target, caller);
       const stamped = stampFooter(args, workers ? path.dirname(workers) : null, defaultRequest);
-      if (stamped === false) emitPreToolUse("deny", LARGE_MESSAGE_REASON, RULE.largeMessage, false);
-      else if (stamped) emitUpdate(stamped, { message: stamped.message });
+      if (stamped) emitUpdate(stamped, { message: stamped.message });
       else if (agy) emitPreToolUse("allow");
       return;
     }
@@ -2485,8 +2485,7 @@ async function main() {
       const result = checkDelegation(workers, event, input, { stampRole: agy || mainLoop, requireTier: agy, codex, agy });
       if (result.decision) ({ decision, reason, rule } = result);
       else if (Object.keys(result).length) {
-        if (hasLargeOutboundMessage([result.task])) emitPreToolUse("deny", LARGE_MESSAGE_REASON, RULE.largeMessage, false);
-        else emitUpdate({ ...input, ...result }, result);
+        emitUpdate({ ...input, ...result }, result);
         return;
       }
     } else if (!decision && tool === "spawn_agent") {
