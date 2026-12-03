@@ -3,6 +3,7 @@ import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 import { npmInvocation } from "../skills/workbench-setup/scripts/cli.mjs";
 
 const skills = ["app-build-publish", "host-ops", "manage-lane", "orchestrate-harnesses", "prompt-for-decisions", "review-storybook", "workbench-setup"];
@@ -116,6 +117,102 @@ function hookSmoke(home, env) {
   }
 }
 
+async function hookUpgrade(tmp, env, release64, release65) {
+  const previous = "^mcp__t3_code_direct__(delegate_task|t3_thread_launch|t3_thread_configure|create_threads|schedule_task)$";
+  const combined = "^mcp__t3_code_direct__(delegate_task|t3_thread_(list|read|launch|configure)|create_threads|schedule_task)$";
+  const observation = "mcp__t3_code__t3_thread_(list|read)";
+  for (const key of ["AGENT_WORKBENCH_STATE_HOME", "CODEX_HOME", "CLAUDE_CONFIG_DIR", "XDG_CONFIG_HOME", "XDG_STATE_HOME", "T3CODE_HOME", "T3CODE_THREAD_ID"]) {
+    delete env[key];
+  }
+  const installer = "skills/workbench-setup/scripts/workbench.mjs";
+  const old = await import(pathToFileURL(path.resolve(release64, installer)).href);
+  const current = await import(pathToFileURL(path.resolve(installer)).href);
+  function identities(api, file, hooks) {
+    return Object.entries(hooks).flatMap(([event, entries]) => entries.flatMap(({ matcher, hooks }, index) =>
+      hooks.map((handler, handlerIndex) => ({ key: api.codexHookKey(file, event, index, handlerIndex),
+        hash: api.codexHookHash(event, matcher, handler) }))));
+  }
+  const table = ({ key, hash }) => `\n[hooks.state.${JSON.stringify(key)}]\ntrusted_hash = ${JSON.stringify(hash)}\n`;
+  for (const scenario of ["direct", "shifted", "missing-proof", "ambiguous-proof", "incomplete-proof"]) {
+    const home = path.join(tmp, scenario);
+    const skills = path.join(home, ".agents", "skills");
+    const codex = path.join(home, ".codex");
+    const file = path.join(codex, "hooks.json");
+    const settings = path.join(codex, "config.toml");
+    const awb = (release, ...args) => run(process.execPath, [path.join(release, "bin/awb.mjs"), "--home", home, ...args],
+      { env: { ...env, HOME: home, USERPROFILE: home } });
+    const deploy = (release) => fs.cpSync(path.join(release, "skills"), skills, { recursive: true });
+    const readHooks = () => JSON.parse(fs.readFileSync(file, "utf8"));
+    const writeHooks = (value) => fs.writeFileSync(file, JSON.stringify(value));
+    const statuses = (release) => JSON.parse(awb(release, "status", "--json")).codex_trust;
+    const allTrusted = (trust) => assert.ok(Object.values(trust).length && Object.values(trust).every((status) => status === "trusted"),
+      JSON.stringify(trust));
+
+    fs.mkdirSync(codex, { recursive: true });
+    writeHooks({ note: "foreign configuration", hooks: { PreToolUse: [
+      { matcher: "^fixture-first$", hooks: [{ type: "command", command: "foreign-first" }] },
+    ] } });
+    deploy(release64);
+    assert.equal(awb(release64, "--version").trim(), "0.2.64");
+    awb(release64, "install");
+    const original = readHooks();
+    const list = original.hooks.PreToolUse;
+    const slot = list.findIndex(({ matcher }) => matcher === previous);
+    assert.ok(slot > 0);
+    list.push({ matcher: "^fixture-last$", hooks: [
+      { type: "command", command: "foreign-last-a" }, { type: "command", command: "foreign-last-b", timeout: 9 },
+    ] });
+    if (scenario !== "direct") {
+      // Model a preexisting exact observation hook. v0.2.65 will only append its combined group.
+      list.splice(1, 0, { matcher: observation, hooks: list[slot].hooks });
+    }
+    writeHooks(original);
+    const originalBytes = fs.readFileSync(file);
+    const trusted = identities(old, file, original.hooks);
+    fs.appendFileSync(settings, trusted.map(table).join(""));
+    const trust64 = statuses(release64);
+    allTrusted(trust64);
+
+    if (scenario !== "direct") {
+      deploy(release65);
+      assert.equal(awb(release65, "--version").trim(), "0.2.65");
+      awb(release65, "install");
+      const shifted = readHooks().hooks.PreToolUse;
+      assert.deepEqual(shifted, [...list.filter(({ matcher }) => matcher !== previous), { ...list[slot + 1], matcher: combined }]);
+      const trust65 = statuses(release65);
+      assert.equal(trust65[combined], "untrusted");
+      assert.ok(Object.values(trust65).filter((status) => status === "modified").length >= 3);
+      const anchor = trusted.find(({ key }) => key === old.codexHookKey(file, "PreToolUse", slot + 1));
+      if (scenario === "missing-proof" || scenario === "incomplete-proof") {
+        const evidence = scenario === "missing-proof" ? anchor : trusted.find(({ key }) =>
+          key === old.codexHookKey(file, "PreToolUse", list.length - 1, 1));
+        const before = fs.readFileSync(settings, "utf8");
+        assert.ok(before.includes(table(evidence)));
+        fs.writeFileSync(settings, before.replace(table(evidence), ""));
+      } else if (scenario === "ambiguous-proof") {
+        fs.appendFileSync(settings, table({ ...anchor, key: old.codexHookKey(file, "PreToolUse", list.length + 2) }));
+      }
+    }
+    const before = fs.readFileSync(file);
+    const configBefore = fs.readFileSync(settings);
+    deploy(".");
+    const output = awb(".", "install");
+    assert.deepEqual(fs.readFileSync(settings), configBefore);
+    if (scenario.endsWith("-proof")) {
+      assert.deepEqual(fs.readFileSync(file), before);
+      assert.equal(statuses(".")[combined], "untrusted");
+      assert.match(output, /Review the v0\.2\.65 hooks with \/hooks in Codex/);
+    } else {
+      assert.deepEqual(readHooks(), original);
+      assert.deepEqual(identities(current, file, readHooks().hooks), trusted);
+      assert.deepEqual(statuses("."), trust64);
+      assert.doesNotMatch(output, /\/hooks in Codex/);
+      if (scenario === "direct") assert.deepEqual(fs.readFileSync(file), originalBytes);
+    }
+    console.log(`Verified Codex hook upgrade (${scenario})`);
+  }
+}
+
 const check = process.argv[2];
 if (check === "tests") {
   const tests = fs.readdirSync("tests", { withFileTypes: true })
@@ -127,7 +224,9 @@ if (check === "tests") {
   const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "awb-ci-")));
   try {
     const env = { ...process.env, npm_config_cache: path.join(tmp, "npm-cache") };
-    if (check === "package") {
+    if (check === "hook-upgrade") {
+      await hookUpgrade(tmp, env, ...process.argv.slice(3));
+    } else if (check === "package") {
       const output = npm("npm", ["pack", "--dry-run", "--json"], { env });
       const files = JSON.parse(output)[0].files.map((item) => item.path).sort();
       const expected = [
