@@ -47,7 +47,7 @@ const RULE = {
 const THREAD_LIMIT_MAXIMA = { list_limit: 25, read_limit: 20, run_limit: 3 };
 const OUTBOUND_MESSAGE_LIMIT = 16 * 1024;
 const ENCODED_RUN_LIMIT = 1024;
-const LARGE_MESSAGE_REASON = "Large or binary content isn't sent in messages. Same host: attach with t3_attachment_prepare_upload + t3_thread_send_attachments. Cross host: `awb share put <file>`. Repo files: send path + commit + sha256.";
+const LARGE_MESSAGE_REASON = "Large or binary content isn't sent in messages. Body limit 16 KiB; no encoded run over 1 KiB. For text, shorten or summarize. Same host: attach with t3_attachment_prepare_upload + t3_thread_send_attachments. Cross host: `awb share put <file>`. Repo files: send path + commit + sha256.";
 const T3_MODEL = "Set target.model (and effort in target.options) for the Worker tier you chose " +
   "before dispatching with delegate_task.";
 const READ_ONLY_STAMP = "This Worker is read-only: no file writes or edits (including write_file and edit_file), commits, pushes, PRs, or other state changes. " +
@@ -136,18 +136,54 @@ function threadObservationDenial(tool, input, workers, event) {
   return undefined;
 }
 
-function hasLargeOutboundMessage(tool, args) {
-  const bodies = tool === "mcp__t3_code__t3_thread_send" ? [args?.message]
-    : tool === "mcp__t3_code__t3_thread_launch" ? [args?.message]
-      : tool === "mcp__t3_code__delegate_task" ? [args?.task]
-        : tool === "mcp__t3_code__create_threads"
-          ? (Array.isArray(args?.threads) ? args.threads.map((thread) => thread?.prompt) : [])
-          : [];
+function outboundMessageBodies(tool, args, { agy, codex }) {
+  switch (tool) {
+    case "SendMessage":
+      // Older Claude tool schemas use top-level content and reason fields.
+      return agy || codex ? [] : [args?.message, args?.content, args?.summary, args?.message?.reason, args?.reason];
+    case "t3_thread_send":
+      return agy ? [args?.message] : [];
+    case "mcp__t3_code__t3_thread_send":
+    case "mcp__t3_code__t3_thread_launch":
+      return [args?.message];
+    case "mcp__t3_code__delegate_task":
+      return [args?.task];
+    case "mcp__t3_code__schedule_task":
+      return [args?.prompt];
+    case "mcp__t3_code__create_threads":
+      return Array.isArray(args?.threads) ? args.threads.map((thread) => thread?.prompt) : [];
+    default:
+      return [];
+  }
+}
+
+function hasWrappedEncodedRun(body) {
+  let base64Length = 0;
+  let hexLength = 0;
+  for (const line of body.split("\n")) {
+    const row = line.trim();
+    if (/^[A-Za-z0-9+/_-]{2,}={0,2}$/.test(row)) {
+      base64Length += row.length;
+      if (base64Length > ENCODED_RUN_LIMIT) return true;
+      if (row.endsWith("=")) base64Length = 0;
+    } else {
+      base64Length = 0;
+    }
+    // Allow plain hex bytes and hexdump -C rows with an offset and text gutter.
+    const hex = /^(?:[0-9a-f]{8}[ \t]{2,})?([0-9a-f]{2}(?:[ \t]+[0-9a-f]{2})*)(?:[ \t]+\|.*\|)?$/i.exec(row);
+    hexLength = hex ? hexLength + hex[1].replace(/[ \t]/g, "").length : 0;
+    if (hexLength > ENCODED_RUN_LIMIT) return true;
+  }
+  return false;
+}
+
+function hasLargeOutboundMessage(bodies) {
   for (const body of bodies) {
     if (typeof body !== "string") continue;
     if (body.length > OUTBOUND_MESSAGE_LIMIT || Buffer.byteLength(body, "utf8") > OUTBOUND_MESSAGE_LIMIT) return true;
     if ([...body.matchAll(/[A-Za-z0-9+/_-]+={0,2}/g)].some(([run]) => Buffer.byteLength(run, "utf8") > ENCODED_RUN_LIMIT) ||
-        [...body.matchAll(/data:[^\s"'<>]*/gi)].some(([run]) => Buffer.byteLength(run, "utf8") > ENCODED_RUN_LIMIT)) return true;
+        [...body.matchAll(/(?<![\w-])data:[^\s"'<>]*/gi)].some(([run]) => Buffer.byteLength(run, "utf8") > ENCODED_RUN_LIMIT) ||
+        hasWrappedEncodedRun(body)) return true;
   }
   return false;
 }
@@ -2267,7 +2303,7 @@ async function main() {
     const normalizedTool = typeof tool === "string" ? tool.replaceAll("-", "_") : tool;
     const canonicalTool = codex && typeof normalizedTool === "string"
       ? normalizedTool.replace(/^mcp__t3_code_direct__/, "mcp__t3_code__") : normalizedTool;
-    if (hasLargeOutboundMessage(canonicalTool, args)) {
+    if (hasLargeOutboundMessage(outboundMessageBodies(canonicalTool, args, { agy, codex }))) {
       emitPreToolUse("deny", LARGE_MESSAGE_REASON, RULE.largeMessage, false);
       return;
     }

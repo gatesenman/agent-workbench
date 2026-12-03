@@ -3187,21 +3187,21 @@ describe("policy hook", () => {
   });
 
   test("outbound T3 message bodies enforce UTF-8 and encoded-run limits on every hook adapter", () => {
-    const denial = "Large or binary content isn't sent in messages. Same host: attach with t3_attachment_prepare_upload + t3_thread_send_attachments. Cross host: `awb share put <file>`. Repo files: send path + commit + sha256.";
+    const denial = "Large or binary content isn't sent in messages. Body limit 16 KiB; no encoded run over 1 KiB. For text, shorten or summarize. Same host: attach with t3_attachment_prepare_upload + t3_thread_send_attachments. Cross host: `awb share put <file>`. Repo files: send path + commit + sha256.";
     const toolNames = {
       claude: (name) => `mcp__t3-code__${name}`,
       codex: (name) => `mcp__t3_code_direct__${name}`,
       antigravity: (name) => `mcp_t3-code_${name}`,
     };
-    const call = (host, name, input) => {
+    const call = (host, name, input, toolName = toolNames[host](name)) => {
       if (host === "antigravity") {
-        const result = antigravity({ name: toolNames[host](name), args: input }, {
+        const result = antigravity({ name: toolName, args: input }, {
           T3CODE_THREAD_ID: "unmapped-thread", T3CODE_HOME: path.join(directory, "message-guard-t3"),
         });
         return result?.decision === "deny" ? result.reason : null;
       }
       const result = run(JSON.stringify({ hook_event_name: "PreToolUse", session_id: `message-guard-${host}`,
-        tool_name: toolNames[host](name), tool_input: input }), { env: {
+        tool_name: toolName, tool_input: input }), { env: {
           T3CODE_HOME: path.join(directory, "message-guard-t3"), T3CODE_THREAD_ID: "",
         }, args: ["--workers", workers, ...(host === "codex" ? ["--host", "codex"] : [])] });
       const output = result.stdout ? JSON.parse(result.stdout).hookSpecificOutput : null;
@@ -3211,6 +3211,7 @@ describe("policy hook", () => {
       ["t3_thread_send", (body) => ({ message: body })],
       ["t3_thread_launch", (body) => ({ message: body })],
       ["delegate_task", (body) => ({ task: body, target: { model: "gpt-6-luna" } })],
+      ["schedule_task", (body) => ({ prompt: body, schedule: { type: "interval", everyMs: 60000 } })],
     ];
     for (const host of Object.keys(toolNames)) {
       for (const [name, args] of bodies) {
@@ -3221,13 +3222,21 @@ describe("policy hook", () => {
         { prompt: "x".repeat(16 * 1024 + 1), target: { environmentId: "env", projectId: "project", model: "gpt-6-luna" } },
       ] }), denial, `${host} mixed batch`);
     }
-    for (const tool_name of ["mcp__t3_code__t3_thread_send", "mcp__t3-code__t3_thread_send"]) {
-      const result = run(JSON.stringify({ hook_event_name: "PreToolUse", session_id: "message-guard-codex-alias",
-        tool_name, tool_input: { message: "x".repeat(16 * 1024 + 1) } }), { env: {
-        T3CODE_HOME: path.join(directory, "message-guard-t3"), T3CODE_THREAD_ID: "",
-      }, args: ["--workers", workers, "--host", "codex"] });
-      assert.equal(JSON.parse(result.stdout).hookSpecificOutput.permissionDecisionReason, denial, tool_name);
+    for (const prefix of ["mcp__t3_code__", "mcp__t3-code__"]) {
+      for (const [name, args] of bodies.filter(([name]) => name === "t3_thread_send" || name === "schedule_task")) {
+        assert.equal(call("codex", name, args("A".repeat(1025)), prefix + name), denial, prefix + name);
+      }
     }
+    assert.equal(call("antigravity", "t3_thread_send", { message: "A".repeat(1025) }, "t3_thread_send"), denial);
+
+    const nativeSend = (args) => call("claude", "SendMessage", args, "SendMessage");
+    assert.equal(nativeSend({ to: "worker", message: "A".repeat(1025), summary: "Short preview" }), denial);
+    assert.equal(nativeSend({ to: "worker", message: "é".repeat(8193) }), denial);
+    assert.equal(nativeSend({ to: "worker", message: "Review the change.", summary: "A".repeat(1025) }), denial);
+    assert.equal(nativeSend({ to: "worker", message: { type: "shutdown_request", reason: "A".repeat(1025) } }), denial);
+    assert.equal(nativeSend({ type: "message", recipient: "worker", content: "A".repeat(1025) }), denial);
+    assert.equal(nativeSend({ type: "shutdown_request", recipient: "worker", reason: "A".repeat(1025) }), denial);
+    assert.equal(nativeSend({ to: "worker", message: "Review the change.", summary: "Review request" }), null);
 
     const send = (body, host = "claude") => call(host, "t3_thread_send", { message: body });
     assert.equal(send("a ".repeat(8 * 1024)), null, "exact 16 KiB body");
@@ -3241,7 +3250,27 @@ describe("policy hook", () => {
     const dataPrefix = "data:text/plain,";
     assert.equal(send(dataPrefix + "x".repeat(1024 - dataPrefix.length)), null, "exact data URI run");
     assert.equal(send(dataPrefix + "x".repeat(1025 - dataPrefix.length)), denial, "data URI run overflow");
+    for (const label of ["metadata", "userdata"]) {
+      assert.equal(send(`${label}:text/plain,${"!".repeat(1025)}`), null, label);
+    }
+    const wrap = (encoded) => encoded.match(/.{1,76}/g).join("\r\n");
+    const base64 = Buffer.alloc(768, 0x61).toString("base64");
+    assert.equal(send(wrap(base64)), null, "wrapped Base64 at 1 KiB");
+    assert.equal(send(`Fixture:\n${wrap(base64 + "YQ==")}`), denial, "wrapped Base64 with a padded final row");
+    const hexRow = "de ad be ef 00 12 34 56  78 9a bc de f0 12 34 56";
+    assert.equal(send(Array(32).fill(hexRow).join("\n")), null, "spaced hex at 1 KiB");
+    assert.equal(send(`Fixture:\n${Array(33).fill(hexRow).join("\n")}`), denial, "spaced hex across rows");
+    const hexDump = Array.from({ length: 33 }, (_, index) =>
+      `${(index * 16).toString(16).padStart(8, "0")}  ${hexRow}  |................|`).join("\n");
+    assert.equal(send(hexDump), denial, "hexdump rows with offsets and text gutters");
     assert.equal(send("Review this change. ".repeat(700)), null, "ordinary long brief under 16 KiB");
+    const brief = [
+      "Review the policy hook and the installer registration.",
+      "Scope the change to the outbound message guard.",
+      "Confirm the fixtures cover regular prose and wrapped payloads.",
+      "Report the pushed commit and the GitHub Actions result.",
+    ].join("\n");
+    assert.equal(send(Array(12).fill(brief).join("\n\n")), null, "ordinary multi-line brief");
     assert.equal(call("claude", "t3_thread_send", { message: "Short note.", attachment: { data: "A".repeat(2048) } }), null,
       "attachment metadata is outside the body rule");
     assert.equal(call("claude", "t3_thread_read", { limit: 5, runLimit: 1, message: "A".repeat(2048) }), null, "unrelated tool untouched");
