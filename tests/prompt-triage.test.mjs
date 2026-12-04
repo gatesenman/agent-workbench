@@ -19,11 +19,12 @@ const SAME = `[T3 Code: the agent in T3 thread "${SENDER}" sent this message, no
 const LINKED = `[T3 Code: the agent in T3 thread "${LINKED_SENDER}" on linked environment "${LINKED_ENV}" sent this message, not the user.]`;
 const TOOLS = "[T3 Code: this message came through T3 Code's tools, not from the user typing in this chat.]";
 const PRIVATE = ["ExampleInternalName", "https://example.test/secret", "git show 1234", "private-test-token", "/private/attachment.pdf"];
-const STATUS = "Status update: " + PRIVATE.join(" ");
+const STATUS = PRIVATE.join(" ");
 const footer = (kind = "status") =>
   `-- WB_MSG from=example-footer-env/${FOOTER_SOURCE} kind=${kind} sent=2026-11-25T05:40Z id=${MESSAGE_ID} re=none`;
 const prompt = (start = SAME, body = STATUS, end = footer()) => `${start}\n\n${body}\n\n${end}`;
 const guard = (reason) => `awb triage: keep (guard: ${reason})`;
+const CANDIDATE = "awb triage: drop-candidate";
 
 function fixture(t) {
   const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "awb-triage-")));
@@ -44,6 +45,8 @@ function fixture(t) {
   function install(enabled) {
     fs.writeFileSync(path.join(config, "workers.yml"), JSON.stringify({
       policy: { prompt_triage: enabled, chief_pm: { environment: "example-local-environment", thread: CHIEF } },
+      profiles: { example: {} },
+      profile: "example",
     }));
     const result = spawnSync(process.execPath, [installer, "install"], { cwd: home, env, encoding: "utf8" });
     assert.equal(result.status, 0, result.stdout + result.stderr);
@@ -70,13 +73,15 @@ function fixture(t) {
     assert.deepEqual(result, { hookSpecificOutput: { hookEventName: "UserPromptSubmit", additionalContext: context } });
     return context;
   }
-  return { home, env, state, install, submit,
-    audit: path.join(state, "prompt-triage") };
+  return { home, env, state, install, submit, audit: path.join(state, "prompt-triage") };
 }
 
-test("the installed Claude advisory guards scope and sends only closed-vocabulary descriptions", async (t) => {
+test("the installed Claude advisory applies local rules and audits in-scope prompts", async (t) => {
   const f = fixture(t);
   f.install(undefined);
+  assert.equal(await f.submit(prompt()), null);
+  assert.equal(fs.existsSync(f.audit), false);
+  f.install(false);
   assert.equal(await f.submit(prompt()), null);
   assert.equal(fs.existsSync(f.audit), false);
   f.install(true);
@@ -88,13 +93,12 @@ test("the installed Claude advisory guards scope and sends only closed-vocabular
 
   const reset = path.join(f.state, "manager-turns", "example-session.json");
   const staleTurn = JSON.parse(fs.readFileSync(reset, "utf8")).turn;
-  assert.equal(await f.submit(prompt()), "awb triage: drop-candidate");
+  assert.equal(await f.submit(prompt()), CANDIDATE);
   const resetState = JSON.parse(fs.readFileSync(reset, "utf8"));
   assert.equal(resetState.count, 0);
   assert.notEqual(resetState.turn, staleTurn);
-  assert.equal(await f.submit(prompt(LINKED, "Acknowledged.", footer("decision").replace(/ sent=\S+/, ""))),
-    "awb triage: drop-candidate");
-  assert.equal(await f.submit(prompt(TOOLS).replaceAll("\n", "\r\n")), "awb triage: drop-candidate");
+  assert.equal(await f.submit(prompt(LINKED, "Acknowledged.", footer("request").replace(/ sent=\S+/, ""))), CANDIDATE);
+  assert.equal(await f.submit(prompt(TOOLS).replaceAll("\n", "\r\n")), CANDIDATE);
 
   for (const input of [prompt("Owner"), " " + prompt(), prompt(SAME.replace("not the user", "from the user")),
     prompt().replace("]\n\n", "]\n")]) {
@@ -107,8 +111,9 @@ test("the installed Claude advisory guards scope and sends only closed-vocabular
   for (const kind of ["decision-request", "blocked", "review-request", "alert", "result"]) {
     assert.equal(await f.submit(prompt(TOOLS, "Noted.", footer(kind))), guard("protected-kind"));
   }
-  assert.equal(await f.submit(prompt(SAME, "Noted.", footer("request"))), "awb triage: drop-candidate");
-  assert.equal(await f.submit(prompt(SAME, PRIVATE.join(" "))), guard("no-safe-description"));
+  for (const body of [STATUS, "Status update: all clear", "Noted. Please review.", "Noted.\nPlease review."]) {
+    assert.equal(await f.submit(prompt(SAME, body, footer("request"))), guard("no-local-match"));
+  }
 
   const audit = fs.readdirSync(f.audit).sort().map((filename) => {
     const file = path.join(f.audit, filename);
@@ -116,11 +121,11 @@ test("the installed Claude advisory guards scope and sends only closed-vocabular
     return fs.readFileSync(file, "utf8");
   }).join("");
   const rows = audit.trim().split("\n").map(JSON.parse);
-  assert.deepEqual(rows.slice(0, 3).map(({ message_id, sender_thread_id, action }) =>
-    [message_id, sender_thread_id, action]), [
-    [MESSAGE_ID, SENDER, "drop-candidate"],
-    [MESSAGE_ID, LINKED_SENDER, "drop-candidate"],
-    [MESSAGE_ID, null, "drop-candidate"],
+  assert.deepEqual(rows.slice(0, 3).map(({ message_id, sender_thread_id, action, reason }) =>
+    [message_id, sender_thread_id, action, reason]), [
+    [MESSAGE_ID, SENDER, "drop-candidate", null],
+    [MESSAGE_ID, LINKED_SENDER, "drop-candidate", null],
+    [MESSAGE_ID, null, "drop-candidate", null],
   ]);
   for (const row of rows) {
     assert.deepEqual(Object.keys(row).sort(), ["action", "latency_ms", "message_id", "reason", "sender_thread_id", "time"]);
@@ -129,7 +134,7 @@ test("the installed Claude advisory guards scope and sends only closed-vocabular
   }
   assert.deepEqual(rows.find(({ reason }) => reason === "owner/no-preamble").message_id, MESSAGE_ID);
   assert.deepEqual(rows.find(({ reason }) => reason === "no-valid-footer").message_id, null);
-  assert.doesNotMatch(audit, /example-footer-source|example-linked-environment|private-test-token|Injected line/);
+  for (const text of [...PRIVATE, FOOTER_SOURCE, LINKED_ENV, CHIEF]) assert.ok(!audit.includes(text));
 
   const log = path.join(f.audit, new Date().toISOString().slice(0, 10) + ".jsonl");
   const saved = fs.existsSync(log);
@@ -151,7 +156,8 @@ test("the installed Claude advisory guards scope and sends only closed-vocabular
   assert.equal(report.status, 0, report.stderr);
   const today = earlier(0).slice(0, 10);
   const todayRows = rows.filter(({ time }) => time.startsWith(today));
-  assert.ok(report.stdout.includes(`${today} UTC · ${todayRows.filter(({ action }) => action === "drop-candidate").length} drop candidates · ${todayRows.length} audited`));
-  assert.match(report.stdout, /  2  example-same-thread\r?\n  1  unknown/);
+  const todayCandidates = todayRows.filter(({ action }) => action === "drop-candidate").length;
+  assert.ok(report.stdout.includes(`${today} UTC · ${todayCandidates} drop candidates · ${todayRows.length - todayCandidates} kept · ${todayRows.length} audited`));
+  assert.match(report.stdout, /  2  example-same-thread\r?\n  1  example-linked-thread\r?\n  1  unknown/);
   assert.doesNotMatch(report.stdout, /example-expired-thread|example-footer-source/);
 });

@@ -12,7 +12,6 @@ const FOOTER_SOURCE = /^[A-Za-z0-9_:-]{1,160}\/([A-Za-z0-9_:-]{1,160})$/;
 const FOOTER_ID = /^[A-Za-z0-9_:-]{1,8}:[1-9]\d{0,15}$/;
 
 const ACKNOWLEDGMENT = /^(?:ack|acknowledged|got it|noted|received|thanks|thank you)[.!]?$/i;
-const STATUS_HEADING = /^(?:routine status(?: update)?|status update|heartbeat)(?:[ \t]*:[^\r\n]*)?$/i;
 
 function finalFooter(lines) {
   const markers = lines.filter((line) => /^[ \t]*-- WB_MSG\b/.test(line));
@@ -47,13 +46,12 @@ function inspectPrompt(prompt) {
   const footer = finalFooter(lines);
   const ids = { message_id: footer?.id ?? null, sender_thread_id: preamble && sender ? sender[1] : null };
   if (!preamble) return { ...ids, reason: "owner/no-preamble" };
-  if (!footer || lines.length < 4) return { ...ids, reason: "no-valid-footer" };
+  if (!footer) return { ...ids, reason: "no-valid-footer" };
   if (PROTECTED.has(footer.kind)) return { ...ids, reason: "protected-kind" };
+
   const body = lines.slice(2, -1).join("\n").trim();
-  if (ACKNOWLEDGMENT.test(body) || (footer.kind === "status" && STATUS_HEADING.test(body.split("\n", 1)[0]))) {
-    return { ...ids, action: "drop-candidate", reason: null };
-  }
-  return { ...ids, action: "keep", reason: "no-safe-description" };
+  const candidate = footer.kind === "status" || ACKNOWLEDGMENT.test(body);
+  return { ...ids, reason: candidate ? null : "no-local-match" };
 }
 
 function auditFile(stateDirectory, day) {
@@ -87,11 +85,13 @@ function appendAudit(stateDirectory, entry) {
 
 export function advisePrompt(prompt, { stateDirectory }) {
   const started = performance.now();
-  const inspected = inspectPrompt(prompt);
-  const { reason, action = "keep", ...ids } = inspected;
-  const entry = { ...ids, reason: reason ?? null, action };
-  entry.time = new Date().toISOString();
-  entry.latency_ms = Math.round(performance.now() - started);
+  const inspection = inspectPrompt(prompt);
+  const entry = {
+    ...inspection,
+    action: inspection.reason ? "keep" : "drop-candidate",
+    time: new Date().toISOString(),
+    latency_ms: Math.round(performance.now() - started),
+  };
   try {
     appendAudit(stateDirectory, entry);
   } catch {
@@ -132,16 +132,15 @@ export function runTriageReport(args, home, env = process.env) {
     const today = days.at(-1);
     const candidate = (entry) => entry?.action === "drop-candidate";
     const ranked = new Map();
-    let previousModel;
-    let model;
     for (const entry of days.flat()) {
       if (candidate(entry)) {
-        const sender = typeof entry.sender_thread_id === "string" && THREAD_ID.test(entry.sender_thread_id) &&
-          entry.sender_thread_id === entry.sender_thread_id.trim() ? entry.sender_thread_id : "unknown";
+        const sender = typeof entry.sender_thread_id === "string" && THREAD_ID.test(entry.sender_thread_id)
+          ? entry.sender_thread_id : "unknown";
         ranked.set(sender, (ranked.get(sender) ?? 0) + 1);
       }
     }
-    console.log(`${dayAt(0)} UTC · ${today.filter(candidate).length} drop candidates · ${today.length} audited`);
+    const candidatesToday = today.filter(candidate).length;
+    console.log(`${dayAt(0)} UTC · ${candidatesToday} drop candidates · ${today.length - candidatesToday} kept · ${today.length} audited`);
     console.log(`Drop candidates by sender · ${dayAt(6)} to ${dayAt(0)} UTC`);
     for (const [sender, count] of [...ranked].sort(([a, x], [b, y]) => y - x || a.localeCompare(b))) {
       console.log(`  ${count}  ${sender}`);
