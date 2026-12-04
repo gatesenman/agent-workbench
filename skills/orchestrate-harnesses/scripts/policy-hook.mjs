@@ -1453,6 +1453,25 @@ function policyStateDirectory() {
   return path.join(root, "agent-workbench");
 }
 
+async function promptTriageContext(workers, thread, prompt) {
+  if (!workers || typeof thread !== "string" || !/^\S+$/.test(thread)) return;
+  let policy;
+  try {
+    policy = JSON.parse(fs.readFileSync(workers, "utf8")).base.policy;
+  } catch {
+    return;
+  }
+  const chief = policy?.chief_pm;
+  if (policy?.prompt_triage !== true || thread !== chief?.thread ||
+      typeof chief.environment !== "string" || !/^\S+$/.test(chief.environment)) return;
+  try {
+    const { advisePrompt } = await import("../../workbench-setup/scripts/prompt-triage.mjs");
+    return advisePrompt(prompt, { stateDirectory: policyStateDirectory() });
+  } catch {
+    return "awb triage: keep (guard: advisory-error)";
+  }
+}
+
 const isSessionId = (value) => typeof value === "string" && /^[A-Za-z0-9_-]+$/.test(value);
 const isT3ThreadId = (value) => typeof value === "string" && value.length > 0 && value === value.trim();
 
@@ -2258,7 +2277,12 @@ async function main() {
         } catch {
           // Block the new prompt if old turn grants may still be on disk.
           emit({ decision: "block", reason: "Could not reset the Manager turn state." });
+          return;
         }
+      }
+      if (host === "claude" && event.agent_id == null) {
+        const context = await promptTriageContext(workers, process.env.T3CODE_THREAD_ID, event.prompt);
+        if (context) emit({ hookSpecificOutput: { hookEventName: "UserPromptSubmit", additionalContext: context } });
       }
       return;
     }

@@ -464,6 +464,16 @@ Workers use a [report checklist](../skills/orchestrate-harnesses/references/work
 
 The [Worker dispatch and hand-back contract](../skills/orchestrate-harnesses/references/manager.md#worker-dispatch-and-hand-back-contract) keeps attempt bookkeeping out of Worker briefs and replies. Record it locally after `delegate_task` returns with `awb pilot dispatch` and `awb pilot handback`; see [Pilot telemetry commands](#pilot-telemetry-commands).
 
+### Claude prompt triage
+
+Prompt triage is off by default. To enable it, set `policy.prompt_triage: true` alongside `policy.chief_pm` in the base private workers override and run `awb install`. The advisory runs on top-level Claude prompts only when the native `T3CODE_THREAD_ID` exactly matches the installed Chief PM thread. Set `policy.prompt_triage: false` and rerun `awb install` to turn it off.
+
+The hook reads the submitted prompt locally. A `drop-candidate` label requires the visible native T3 agent or tools preamble and exactly one valid final WB_MSG footer. Decision requests, blockers, review requests, alerts, and results always receive `keep`. For other kinds, the hook labels a message `drop-candidate` when its footer kind is `status` or its entire body is a standalone acknowledgment such as “Noted.” All remaining prompts receive `keep`.
+
+Claude receives one advisory context line after the existing Manager reset, and the submitted prompt proceeds as sent. An audit-write failure yields `keep`.
+
+Run `awb triage report` for today's UTC counts and a ranking of senders by drop candidates over the last seven UTC days. The tools preamble is counted under `unknown`. The mode-0600 UTC daily JSONL files live under `agent-workbench/prompt-triage/` in the hook's state root. Each record contains the final WB_MSG message ID when valid, the preamble sender thread when present, the action and any guard reason, latency in milliseconds, and time.
+
 ### Private file transfers
 
 `awb share` transfers files on Linux and macOS using Node.js. Use the standalone `awb` or `agent-workbench` command from the `@onsager/awb` npm package, or either launcher installed by Workbench setup. The npm command also works without installed Workbench skills. Run `awb help share` for usage.
