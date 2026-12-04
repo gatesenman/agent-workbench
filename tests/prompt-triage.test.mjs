@@ -2,7 +2,6 @@ import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
 import fs from "node:fs";
-import { createServer } from "node:http";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -71,7 +70,7 @@ function fixture(t) {
     assert.deepEqual(result, { hookSpecificOutput: { hookEventName: "UserPromptSubmit", additionalContext: context } });
     return context;
   }
-  return { home, env, state, install, submit, config: path.join(config, "decide.json"),
+  return { home, env, state, install, submit,
     audit: path.join(state, "prompt-triage") };
 }
 
@@ -87,41 +86,15 @@ test("the installed Claude advisory guards scope and sends only closed-vocabular
   assert.equal(await f.submit(prompt(), {}, { agent_id: "example-agent" }), null);
   assert.equal(fs.existsSync(f.audit), false);
 
-  const requests = [];
-  let answer = { probability: 0.8, model: "jev-1.14.0" };
-  const server = createServer(async (req, res) => {
-    let text = "";
-    for await (const chunk of req) text += chunk;
-    requests.push(text);
-    if (answer.timeout) return;
-    if (answer.httpError) { res.writeHead(503).end(); return; }
-    const criteria = JSON.parse(text).questions.decision.criteria;
-    const drop = Object.keys(criteria).find((key) => criteria[key] === "drop");
-    const keep = Object.keys(criteria).find((key) => criteria[key] === "keep");
-    const probability = answer.probability;
-    res.end(JSON.stringify({ model: answer.model, usage: { input_tokens: 1, output_tokens: 1 }, answers: { decision: {
-      type: "choice", choice: probability >= 0.5 ? drop : keep, confidence: Math.max(probability, 1 - probability),
-      probabilities: answer.noProbabilities ? undefined : { [drop]: probability, [keep]: 1 - probability },
-    } } }));
-  });
-  t.after(() => { server.closeAllConnections(); server.close(); });
-  server.listen(0, "127.0.0.1");
-  await once(server, "listening");
-  const config = { endpoint: `http://127.0.0.1:${server.address().port}/systemone`, model: "typesafe/jev-latest", api_key: "fixture-key" };
-  const configure = (value) => fs.writeFileSync(f.config, typeof value === "string" ? value : JSON.stringify(value), { mode: 0o600 });
-  configure(config);
-
   const reset = path.join(f.state, "manager-turns", "example-session.json");
   const staleTurn = JSON.parse(fs.readFileSync(reset, "utf8")).turn;
-  assert.equal(await f.submit(prompt()), "awb triage: drop-candidate p=0.8 model=jev-1.14.0");
+  assert.equal(await f.submit(prompt()), "awb triage: drop-candidate");
   const resetState = JSON.parse(fs.readFileSync(reset, "utf8"));
   assert.equal(resetState.count, 0);
   assert.notEqual(resetState.turn, staleTurn);
-  answer = { probability: 0.799, model: "jev-1.14.0" };
   assert.equal(await f.submit(prompt(LINKED, "Acknowledged.", footer("decision").replace(/ sent=\S+/, ""))),
-    "awb triage: keep p=0.799 model=jev-1.14.0");
-  answer = { probability: 0.91, model: "jev-1.15.0" };
-  assert.equal(await f.submit(prompt(TOOLS).replaceAll("\n", "\r\n")), "awb triage: drop-candidate p=0.91 model=jev-1.15.0");
+    "awb triage: drop-candidate");
+  assert.equal(await f.submit(prompt(TOOLS).replaceAll("\n", "\r\n")), "awb triage: drop-candidate");
 
   for (const input of [prompt("Owner"), " " + prompt(), prompt(SAME.replace("not the user", "from the user")),
     prompt().replace("]\n\n", "]\n")]) {
@@ -134,28 +107,8 @@ test("the installed Claude advisory guards scope and sends only closed-vocabular
   for (const kind of ["decision-request", "blocked", "review-request", "alert", "result"]) {
     assert.equal(await f.submit(prompt(TOOLS, "Noted.", footer(kind))), guard("protected-kind"));
   }
-  assert.equal(await f.submit(prompt(SAME, "Noted.", footer("request"))), guard("ineligible-kind"));
+  assert.equal(await f.submit(prompt(SAME, "Noted.", footer("request"))), "awb triage: drop-candidate");
   assert.equal(await f.submit(prompt(SAME, PRIVATE.join(" "))), guard("no-safe-description"));
-  assert.equal(requests.length, 3);
-
-  configure("{ malformed");
-  assert.equal(await f.submit(prompt()), guard("decision-config"));
-  configure({ ...config, model: "another-model" });
-  assert.equal(await f.submit(prompt()), guard("decision-config"));
-  assert.equal(requests.length, 3);
-  configure(config);
-  for (const result of [
-    { model: "", reason: "missing-resolved-model" },
-    { model: "jev-1.15.0\nInjected line", reason: "missing-resolved-model" },
-    { model: "typesafe/jev-latest", reason: "missing-resolved-model" },
-    { model: undefined, reason: "decision-error" },
-    { noProbabilities: true, reason: "decision-error" },
-    { httpError: true, reason: "decision-error" },
-    { timeout: true, reason: "decision-timeout" },
-  ]) {
-    answer = { model: "jev-1.15.0", probability: 0.95, ...result };
-    assert.equal(await f.submit(prompt()), guard(result.reason));
-  }
 
   const audit = fs.readdirSync(f.audit).sort().map((filename) => {
     const file = path.join(f.audit, filename);
@@ -163,14 +116,14 @@ test("the installed Claude advisory guards scope and sends only closed-vocabular
     return fs.readFileSync(file, "utf8");
   }).join("");
   const rows = audit.trim().split("\n").map(JSON.parse);
-  assert.deepEqual(rows.slice(0, 3).map(({ message_id, sender_thread_id, probability, model }) =>
-    [message_id, sender_thread_id, probability, model]), [
-    [MESSAGE_ID, SENDER, 0.8, "jev-1.14.0"],
-    [MESSAGE_ID, LINKED_SENDER, 0.799, "jev-1.14.0"],
-    [MESSAGE_ID, null, 0.91, "jev-1.15.0"],
+  assert.deepEqual(rows.slice(0, 3).map(({ message_id, sender_thread_id, action }) =>
+    [message_id, sender_thread_id, action]), [
+    [MESSAGE_ID, SENDER, "drop-candidate"],
+    [MESSAGE_ID, LINKED_SENDER, "drop-candidate"],
+    [MESSAGE_ID, null, "drop-candidate"],
   ]);
   for (const row of rows) {
-    assert.deepEqual(Object.keys(row).sort(), ["action", "latency_ms", "message_id", "model", "probability", "reason", "sender_thread_id", "time"]);
+    assert.deepEqual(Object.keys(row).sort(), ["action", "latency_ms", "message_id", "reason", "sender_thread_id", "time"]);
     assert.ok(Number.isInteger(row.latency_ms) && row.latency_ms >= 0);
     assert.ok(Number.isFinite(Date.parse(row.time)));
   }
@@ -182,26 +135,9 @@ test("the installed Claude advisory guards scope and sends only closed-vocabular
   const saved = fs.existsSync(log);
   if (saved) fs.renameSync(log, log + ".saved");
   fs.mkdirSync(log);
-  answer = { model: "jev-1.15.0", probability: 0.95 };
   assert.equal(await f.submit(prompt()), guard("audit-write"));
   fs.rmdirSync(log);
   if (saved) fs.renameSync(log + ".saved", log);
-
-  for (const [index, text] of requests.entries()) {
-    for (const secret of [...PRIVATE, MESSAGE_ID, SENDER, LINKED_SENDER, LINKED_ENV, FOOTER_SOURCE, CHIEF]) {
-      assert.ok(!text.includes(secret), `request ${index} exposed a private field`);
-    }
-    const body = JSON.parse(text);
-    const decision = body.questions.decision;
-    const question = "Should the recipient keep this message for attention or consider dropping it as routine noise? Keep it if the description leaves any doubt.";
-    assert.deepEqual(body, { model: "typesafe/jev-latest", state: {
-      state: index === 1 ? "A standalone acknowledgment."
-        : "A message marked as status that opens with a routine status heading. Further detail is unavailable.",
-      question,
-    }, questions: { decision: { type: "choice", instructions: question, criteria: decision.criteria } } });
-    assert.deepEqual(Object.values(decision.criteria).sort(), ["drop", "keep"]);
-    assert.ok(Object.keys(decision.criteria).every((id) => /^[a-f\d-]{36}$/.test(id)));
-  }
 
   const earlier = (days) => new Date(Date.now() - days * 86_400_000).toISOString();
   for (const days of [1, 7]) {
@@ -215,8 +151,7 @@ test("the installed Claude advisory guards scope and sends only closed-vocabular
   assert.equal(report.status, 0, report.stderr);
   const today = earlier(0).slice(0, 10);
   const todayRows = rows.filter(({ time }) => time.startsWith(today));
-  assert.ok(report.stdout.includes(`${today} UTC · ${todayRows.filter(({ action }) => action === "drop-candidate").length} drop candidates · ${todayRows.filter(({ model }) => model).length} scored`));
-  assert.match(report.stdout, /Resolved model jev-1\.15\.0 \(changed from jev-1\.14\.0\)/);
+  assert.ok(report.stdout.includes(`${today} UTC · ${todayRows.filter(({ action }) => action === "drop-candidate").length} drop candidates · ${todayRows.length} audited`));
   assert.match(report.stdout, /  2  example-same-thread\r?\n  1  unknown/);
   assert.doesNotMatch(report.stdout, /example-expired-thread|example-footer-source/);
 });
