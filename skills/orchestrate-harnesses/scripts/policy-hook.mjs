@@ -314,6 +314,23 @@ function finalFooter(message) {
   if (entries.length === Object.keys(fields).length) return fields;
 }
 
+function sentMessageId(message) {
+  const footer = finalFooter(message);
+  if (!footer) return undefined;
+  const trimmed = message.trimEnd();
+  const line = trimmed.slice(trimmed.lastIndexOf("\n") + 1);
+  const fields = [...line.matchAll(/\s(from|sent)=(\S+)/g)];
+  if (fields.length !== 2) return undefined;
+  const { from, sent } = Object.fromEntries(fields.map(([, key, value]) => [key, value]));
+  const identity = t3Identity();
+  if (!identity?.[0] || !identity[1] || from !== `${identity[0]}/${identity[1]}` ||
+      !sent || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}Z$/.test(sent)) return undefined;
+  const prefix = footerIdPrefix(identity[1]);
+  if (typeof footer.id !== "string" || !footer.id.startsWith(prefix) ||
+      !/^[1-9]\d*$/.test(footer.id.slice(prefix.length))) return undefined;
+  return footer.id;
+}
+
 function explicitSendEnvironment(input) {
   return typeof input.environmentId === "string" ? input.environmentId.trim() : "";
 }
@@ -2246,8 +2263,13 @@ async function main() {
       return;
     }
     if (event.hook_event_name === "PostToolUse") {
-      if (event.tool_name !== "Agent" && event.tool_name !== "Task") return;
-      const context = postToolModelContext(workers, event);
+      let context;
+      if (event.tool_name === "Agent" || event.tool_name === "Task") {
+        context = postToolModelContext(workers, event);
+      } else {
+        const { CLAUDE_T3_SEND_MATCHER } = await import("../../workbench-setup/scripts/claude-hook-matchers.mjs").catch(() => ({}));
+        if (CLAUDE_T3_SEND_MATCHER?.test(event.tool_name)) context = sentMessageId(event.tool_input?.message);
+      }
       if (context) emit({ hookSpecificOutput: { hookEventName: "PostToolUse", additionalContext: context } });
       return;
     }

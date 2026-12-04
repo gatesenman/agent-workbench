@@ -2111,9 +2111,10 @@ process.stdout.write(${JSON.stringify(stdout)});
     assert.deepEqual(entries.slice(1).map((entry) => entry.matcher),
       [".*"]);
     assert.deepEqual(settings.hooks.UserPromptSubmit, [{ hooks: [f.claudeHandler] }]);
-    assert.deepEqual(settings.hooks.PostToolUse, [{
-      matcher: "Agent|Task", hooks: [f.claudeHandler],
-    }]);
+    assert.deepEqual(settings.hooks.PostToolUse, [
+      { matcher: "Agent|Task", hooks: [f.claudeHandler] },
+      { matcher: "^mcp__t3[-_]code(?:_direct)?__t3_thread_send$", hooks: [f.claudeHandler] },
+    ]);
     const stopEntry = settings.hooks.Stop.at(-1);
     assert.deepEqual(stopEntry, { hooks: [f.claudeHandler] });
     for (const entry of entries.slice(1)) {
@@ -2123,19 +2124,22 @@ process.stdout.write(${JSON.stringify(stdout)});
     assert.deepEqual(f.stateJson().hooks, [
       ...entries.slice(1).map((entry) => ({ ...entry, key: `PreToolUse:${entry.matcher}` })),
       { ...settings.hooks.UserPromptSubmit[0], key: "UserPromptSubmit" },
-      { ...settings.hooks.PostToolUse[0], key: "PostToolUse:Agent|Task" },
+      ...settings.hooks.PostToolUse.map((entry) => ({ ...entry, key: `PostToolUse:${entry.matcher}` })),
       { ...stopEntry, key: "Stop" },
     ]);
     assert.deepEqual(JSON.parse(f.run("status").stdout).hooks, {
       ".*": "applied", UserPromptSubmit: "applied",
-      "PostToolUse:Agent|Task": "applied", Stop: "applied",
+      "PostToolUse:Agent|Task": "applied",
+      "PostToolUse:^mcp__t3[-_]code(?:_direct)?__t3_thread_send$": "applied", Stop: "applied",
     });
-    const postEntry = settings.hooks.PostToolUse[0];
+    const postEntries = settings.hooks.PostToolUse;
     settings.hooks.PostToolUse = [];
     fs.writeFileSync(settingsPath, JSON.stringify(settings));
-    assert.equal(JSON.parse(f.run("status").stdout).hooks["PostToolUse:Agent|Task"], "missing");
+    const missing = JSON.parse(f.run("status").stdout).hooks;
+    assert.equal(missing["PostToolUse:Agent|Task"], "missing");
+    assert.equal(missing["PostToolUse:^mcp__t3[-_]code(?:_direct)?__t3_thread_send$"], "missing");
     f.run("install");
-    assert.deepEqual(f.json(settingsPath).hooks.PostToolUse, [postEntry]);
+    assert.deepEqual(f.json(settingsPath).hooks.PostToolUse, postEntries);
     const before = f.snapshot();
     assert.match(f.run("install").stdout, /no-op/);
     assert.deepEqual(f.snapshot(), before);
@@ -2155,11 +2159,11 @@ process.stdout.write(${JSON.stringify(stdout)});
     const fresh = f.stateJson();
     const settings = f.json(settingsPath);
     const post = fresh.hooks.find((entry) => entry.key === "PostToolUse:Agent|Task");
-    const older = fresh.hooks.filter((entry) => entry !== post && entry.key !== "UserPromptSubmit");
+    const older = fresh.hooks.filter((entry) => !entry.key.startsWith("PostToolUse:") && entry.key !== "UserPromptSubmit");
     const olderSettings = { ...settings.hooks };
     delete olderSettings.PostToolUse;
     delete olderSettings.UserPromptSubmit;
-    const splitSettings = { ...settings.hooks };
+    const splitSettings = { ...settings.hooks, PostToolUse: settings.hooks.PostToolUse.filter((entry) => entry.matcher === post.matcher) };
     delete splitSettings.UserPromptSubmit;
     for (const split of [false, true]) {
       f.write(statePath, JSON.stringify({ ...fresh, hooks: older, ...(split ? { post_hooks: [post] } : {}) }));
@@ -2168,6 +2172,7 @@ process.stdout.write(${JSON.stringify(stdout)});
       assert.equal(status[".*"], "applied");
       assert.equal(status.Stop, "applied");
       assert.equal(status["PostToolUse:Agent|Task"], split ? "applied" : undefined);
+      assert.equal(status["PostToolUse:^mcp__t3[-_]code(?:_direct)?__t3_thread_send$"], undefined);
       f.run("install");
       const upgraded = f.stateJson();
       assert.deepEqual(upgraded.hooks, fresh.hooks);
@@ -2199,7 +2204,8 @@ process.stdout.write(${JSON.stringify(stdout)});
     fs.writeFileSync(settingsPath, JSON.stringify(settings));
     assert.deepEqual(JSON.parse(f.run("status").stdout).hooks, {
       ".*": "missing", UserPromptSubmit: "applied",
-      "PostToolUse:Agent|Task": "applied", Stop: "applied",
+      "PostToolUse:Agent|Task": "applied",
+      "PostToolUse:^mcp__t3[-_]code(?:_direct)?__t3_thread_send$": "applied", Stop: "applied",
     });
     f.run("install");
     const reapplied = f.json(settingsPath).hooks.PreToolUse;
@@ -2234,7 +2240,8 @@ process.stdout.write(${JSON.stringify(stdout)});
     f.run("install");
     const saved = f.stateJson().hooks;
     assert.deepEqual(saved.map((entry) => entry.key), [
-      "PreToolUse:.*", "UserPromptSubmit", "PostToolUse:Agent|Task", "Stop",
+      "PreToolUse:.*", "UserPromptSubmit", "PostToolUse:Agent|Task",
+      "PostToolUse:^mcp__t3[-_]code(?:_direct)?__t3_thread_send$", "Stop",
     ]);
     f.run("uninstall");
     const hooks = f.json(settingsPath).hooks;
@@ -2292,7 +2299,7 @@ process.stdout.write(${JSON.stringify(stdout)});
     assert.deepEqual(file.hooks.UserPromptSubmit, [foreignPrompt, prompt]);
     assert.deepEqual(f.stateJson().codex_hooks, [...file.hooks.PreToolUse.slice(1), file.hooks.Stop[0],
       { ...prompt, event: "UserPromptSubmit" }]);
-    assert.deepEqual(f.stateJson().hooks.length, 4);
+    assert.deepEqual(f.stateJson().hooks.length, 5);
     assert.deepEqual(JSON.parse(f.run("status").stdout).codex_hooks, codexStatuses("applied"));
     const before = f.snapshot();
     assert.match(f.run("install").stdout, /no-op/);
