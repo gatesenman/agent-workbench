@@ -82,6 +82,7 @@ const AGY_EDITS = new Set([
 const AGY_SUBAGENTS = new Set(["invoke_subagent", "define_subagent", "swarm", "run_workflow"]);
 const MANAGER_APPROVAL = "Manager work approval: <link to a Chief PM or owner message>";
 const OBSERVATION_COUNT_EXEMPT = /^mcp__t3[-_]code__(?:t3_thread_list|t3_thread_read|t3_thread_search|t3_environment_links)$/;
+const OBSERVED_DISPATCH_TOOLS = new Set(["mcp__t3_code__delegate_task"]);
 const COUNT_EXEMPT = /^(?:mcp__t3[-_]code__)?(?:t3_thread_send|t3_thread_configure|schedule_task|list_scheduled_tasks|delete_scheduled_task|CronDelete|t3_preview_list|t3_preview_close|watch_pull_request|t3_queue|send_to_user|t3_pending_request|t3_background_wait|orchestrator_capabilities|task_status|task_cancel|t3_thread_wait|SendMessage|TaskStop|Agent|Task|spawn_agent|delegate_task|AskUserQuestion|ToolSearch|pull_request_merge|pull_request_review|pull_request_respond|link_pull_requests?|unwatch_pull_request|pull_request_create)$/;
 const MUTATING_GIT = new Set(["commit", "push", "tag", "merge", "rebase", "reset", "checkout", "switch", "stash", "add"]);
 const APPROVAL_LINE = "Get it first (through the Chief PM when one is registered), then add a line " +
@@ -1465,6 +1466,41 @@ function appendDenial(host, tool, rule, role, { cwd, rawModel, workers, event })
   }
 }
 
+function appendWouldDeny(host, rule, origin) {
+  try {
+    const time = new Date().toISOString();
+    const directory = path.join(policyStateDirectory(), "denials");
+    fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
+    const entry = { time, host, rule, decision: "would-deny", origin, scope: "repository" };
+    const fd = openAuditFile(path.join(directory, `${time.slice(0, 10)}.jsonl`));
+    try {
+      fs.writeFileSync(fd, JSON.stringify(entry) + "\n");
+    } finally {
+      fs.closeSync(fd);
+    }
+  } catch {
+    // Observation is best-effort and cannot affect the tool decision.
+  }
+}
+
+async function observeWorkerDispatch(host, event, tool) {
+  const canonicalTool = typeof tool === "string"
+    ? tool.replaceAll("-", "_").replace(/^mcp__t3_code_direct__/, "mcp__t3_code__")
+    : tool;
+  if (!OBSERVED_DISPATCH_TOOLS.has(canonicalTool)) return;
+  if (typeof event?.cwd !== "string" || !event.cwd.trim()) return;
+  try {
+    const repositoryRoot = path.resolve(event.cwd);
+    const { evaluateActionAtRepository } = await import("../../workbench-setup/scripts/rules-test.mjs");
+    const result = evaluateActionAtRepository(repositoryRoot, "worker.dispatch");
+    if (!result.matched || result.rule.decide !== "deny") return;
+    const origin = result.rule.origin?.file === path.join(repositoryRoot, ".awb.yml") ? "repository" : "user";
+    appendWouldDeny(host, result.rule.id, origin);
+  } catch {
+    // Observation is best-effort and cannot affect the tool decision.
+  }
+}
+
 async function isObserverThread(workers, event, thread, sessionDriver) {
   try {
     const { config } = selectWorkerProfile(JSON.parse(fs.readFileSync(workers, "utf8")), event);
@@ -2572,9 +2608,12 @@ async function main() {
       const input = isDict(args) ? args : {};
       const result = checkDelegation(workers, event, input, { stampRole: agy || mainLoop, requireTier: agy, codex, agy });
       if (result.decision) ({ decision, reason, rule } = result);
-      else if (Object.keys(result).length) {
-        emitUpdate({ ...input, ...result }, result);
-        return;
+      else {
+        await observeWorkerDispatch(agy || codex ? host : "claude", event, normalizedTool);
+        if (Object.keys(result).length) {
+          emitUpdate({ ...input, ...result }, result);
+          return;
+        }
       }
     } else if (!decision && tool === "spawn_agent") {
       const input = isDict(args) ? args : {};
