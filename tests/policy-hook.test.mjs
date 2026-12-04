@@ -2315,8 +2315,8 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
   test("stop uses the last line of a multi-line final paragraph", () => {
     for (const message of [
       "Next:\n- Let me know whether to deploy",
-      "Status:\n- Waiting on your OK to proceed",
-      "进度：\n请确认默认规则是否适用。",
+      "Status:\n- Do you want me to proceed",
+      "进度：\n默认规则适用吗？",
     ]) {
       assert.equal(invokeStop({ hook_event_name: "Stop", last_assistant_message: message }).decision, "block", message);
     }
