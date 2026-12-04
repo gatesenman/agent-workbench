@@ -73,6 +73,9 @@ function installedCli(tmp, tarball, env) {
   assert.equal(result.status, 0, [launcher, result.stdout, result.stderr].join("\n"));
   assert.equal(result.stdout.trim(), version);
   assert.match(run(process.execPath, [entry, "--home", home, "help", "share"], options), /Usage: awb share put/);
+  assert.match(run(process.execPath, [entry, "--home", home, "triage", "report"], {
+    ...options, env: { ...env, AGENT_WORKBENCH_STATE_HOME: path.join(home, ".local", "state") },
+  }), /No drop candidates/);
   return { entry, home, project };
 }
 
@@ -356,6 +359,7 @@ if (check === "tests") {
         "skills/workbench-setup/scripts/cli.mjs",
         "skills/workbench-setup/scripts/escalate.mjs",
         "skills/workbench-setup/scripts/decide.mjs",
+        "skills/workbench-setup/scripts/prompt-triage.mjs",
         "skills/workbench-setup/scripts/pilot.mjs",
         "skills/workbench-setup/scripts/share.mjs",
         "skills/workbench-setup/scripts/prune.mjs",

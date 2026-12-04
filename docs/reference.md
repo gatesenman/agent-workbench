@@ -464,6 +464,16 @@ Workers use a [report checklist](../skills/orchestrate-harnesses/references/work
 
 The [Worker dispatch and hand-back contract](../skills/orchestrate-harnesses/references/manager.md#worker-dispatch-and-hand-back-contract) keeps attempt bookkeeping out of Worker briefs and replies. Record it locally after `delegate_task` returns with `awb pilot dispatch` and `awb pilot handback`; see [Pilot telemetry commands](#pilot-telemetry-commands).
 
+### Claude prompt triage
+
+Prompt triage is off by default. To enable it, set `policy.prompt_triage: true` alongside `policy.chief_pm` in the base private workers override and run `awb install`. The advisory runs on top-level Claude prompts only when the native `T3CODE_THREAD_ID` exactly matches the installed Chief PM thread. It reuses the System One configuration above with `model` set to `typesafe/jev-latest`. Set `policy.prompt_triage: false` and rerun `awb install` to turn it off.
+
+The hook uses the visible native T3 agent or tools preamble as a heuristic for advice. It requires exactly one valid final WB_MSG footer. Decision requests, blockers, review requests, alerts, and results always keep. Only a recognized routine status heading or standalone acknowledgment in an eligible message yields a fixed neutral description for System One. The request uses two options, `keep` and `drop`, and contains only that description and fixed decision text. The private benchmark used manual paraphrases, so its drop rate does not estimate the live rate for this hook.
+
+Claude receives one context line after the existing Manager reset. A valid score of at least 0.80 for `drop` with a resolved model yields a drop candidate for review. The hook keeps on a two-second timeout, configuration or provider failure, invalid response, or audit-write failure. The submitted prompt proceeds normally.
+
+Run `awb triage report` for today's UTC candidate counts and the last seven UTC days ranked by the sender thread shown in the preamble. The tools form has an unknown sender. The report notes the most recent resolved model change in that window on one line. The mode-0600 UTC daily JSONL files live under `agent-workbench/prompt-triage/` in the hook's state root. Each record contains the final WB_MSG message ID when valid, the preamble sender thread when present, action, guard reason, drop probability, resolved model, latency in milliseconds, and time.
+
 ### Private file transfers
 
 `awb share` transfers files on Linux and macOS using Node.js. Use the standalone `awb` or `agent-workbench` command from the `@onsager/awb` npm package, or either launcher installed by Workbench setup. The npm command also works without installed Workbench skills. Run `awb help share` for usage.

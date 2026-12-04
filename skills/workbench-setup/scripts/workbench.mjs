@@ -19,6 +19,7 @@ import { runShare, shareHelp } from "./share.mjs";
 import { runRulesTest } from "./rules-test.mjs";
 import { CLAUDE_T3_SEND_MATCHER } from "./claude-hook-matchers.mjs";
 import { runDecide } from "./decide.mjs";
+import { runTriageReport, triageHelp } from "./prompt-triage.mjs";
 
 const [nodeMajor, nodeMinor] = process.versions.node.split(".").map(Number);
 if (nodeMajor < 22 || (nodeMajor === 22 && nodeMinor < 20)) {
@@ -325,7 +326,10 @@ function validateWorkerShape(config, { profile = false } = {}) {
   }
   if (has(config, "policy")) {
     keys(config.policy, ["max_auto_rework", "thread_limits", "context", "stop_classifier", "browser", "schedules", "manager_models",
-      "manager_threads", "observer_threads", "manager_model_pairs", "one_shot_jobs", "chief_pm"], "policy");
+      "manager_threads", "observer_threads", "manager_model_pairs", "one_shot_jobs", "chief_pm", "prompt_triage"], "policy");
+    if (has(config.policy, "prompt_triage") && (profile || typeof config.policy.prompt_triage !== "boolean")) {
+      throw new Conflict("policy.prompt_triage must be a boolean in the base policy");
+    }
     if (has(config.policy, "thread_limits")) {
       keys(config.policy.thread_limits, THREAD_LIMIT_KEYS, "policy.thread_limits");
       for (const key of THREAD_LIMIT_KEYS) {
@@ -2869,6 +2873,7 @@ const COMMANDS = {
   share: "Transfer files through a private R2 bucket",
   rules: "Evaluate repository policy rules (dry run)",
   decide: "Evaluate a decision from JSON on stdin using the configured System One provider",
+  triage: "Report local Claude prompt triage",
   version: "Print the installed Agent Workbench version",
 };
 const USAGE = "usage: awb [--home HOME] [--skills-cmd SKILLS_CMD] [--cwd CWD] " +
@@ -2902,7 +2907,7 @@ function parseArguments(argv) {
       fail(`unrecognized arguments: ${argv[index]}`);
     } else if (options.command === undefined) {
       options.command = flag;
-      if (["ops", "prune", "escalate", "pilot", "share", "rules", "decide"].includes(flag)) {
+      if (["ops", "prune", "escalate", "pilot", "share", "rules", "decide", "triage"].includes(flag)) {
         options.subcommandArgs = argv.slice(index + 1);
         if (flag === "decide" && options.subcommandArgs.some((arg) => arg === "--help" || arg === "-h")) {
           options.help = true;
@@ -2948,6 +2953,8 @@ function printHelp(command) {
     runRulesTest(["--help"]);
   } else if (command === "decide") {
     console.log("usage: awb decide [--home HOME]\n\nRead one JSON item or an array from stdin and print advisory choices as JSON.");
+  } else if (command === "triage") {
+    console.log(triageHelp);
   } else if (!command) {
     console.log(`${USAGE}\n\nCommands:`);
     for (const [name, description] of Object.entries(COMMANDS)) console.log(`  ${name.padEnd(10)} ${description}`);
@@ -2985,6 +2992,7 @@ export async function main(argv = process.argv.slice(2)) {
       return runRulesTest(testArgs);
     }
     if (args.command === "decide") return await runDecide(args.home);
+    if (args.command === "triage") return runTriageReport(args.subcommandArgs, args.home);
     if (args.command === "ops") {
       const home = path.resolve(args.home);
       if ([undefined, "help", "--help", "-h"].includes(args.subcommandArgs[0])) {

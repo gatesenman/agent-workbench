@@ -22,7 +22,7 @@ function validateItems(value) {
   });
 }
 
-function readConfig(home) {
+export function readDecisionConfig(home) {
   const file = path.join(home, ".config/agent-workbench/decide.json");
   let stat;
   let config;
@@ -58,7 +58,9 @@ function shuffled(items, draw = Math.random) {
   return result;
 }
 
-export async function evaluateItem(item, config, { fetchImpl = fetch, draw = Math.random } = {}) {
+export async function evaluateItem(item, config, {
+  fetchImpl = fetch, draw = Math.random, signal = AbortSignal.timeout(30_000),
+} = {}) {
   const presented = shuffled(item.options, draw);
   const identities = presented.map((option) => ({ id: crypto.randomUUID(), option }));
   const criteria = Object.fromEntries(identities.map(({ id, option }) => [id, option]));
@@ -76,7 +78,7 @@ export async function evaluateItem(item, config, { fetchImpl = fetch, draw = Mat
           criteria,
         } },
       }),
-      signal: AbortSignal.timeout(30_000),
+      signal,
     });
   } catch {
     throw new Error("decision provider request failed");
@@ -126,7 +128,7 @@ export async function runDecide(home = process.env.HOME ?? ".", input = process.
     let request;
     try { request = JSON.parse(raw); } catch { throw new Error("stdin must contain one JSON item or an array of items"); }
     const items = validateItems(request);
-    const config = readConfig(home);
+    const config = readDecisionConfig(home);
     const results = [];
     for (const item of items) results.push(await evaluateItem(item, config));
     output.write(JSON.stringify(results) + "\n");
