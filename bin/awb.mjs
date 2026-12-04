@@ -10,7 +10,7 @@ import { runEscalate } from "../skills/workbench-setup/scripts/escalate.mjs";
 import { runPilot } from "../skills/workbench-setup/scripts/pilot.mjs";
 import { runShare } from "../skills/workbench-setup/scripts/share.mjs";
 
-const commands = ["install", "update", "status", "lanes", "trust", "uninstall", "workers", "ops"];
+const commands = ["install", "update", "status", "lanes", "trust", "uninstall", "workers", "ops", "rules"];
 const usage = `Usage: awb <command> [options]
 
 Commands:
@@ -27,6 +27,7 @@ Commands:
   escalate   Prepare an escalation for the Chief PM
   pilot      Record pilot dispatch and handback telemetry
   share      Transfer files through a private R2 bucket
+  rules      Evaluate repository policy rules (dry run)
   version    Show the awb version
   help       Show this help`;
 
@@ -44,7 +45,7 @@ for (let i = 0; i < argv.length; i += 1) {
     process.exit(runPilot(argv.slice(i + 1), home));
   } else if (!args.length && argv[i] === "share") {
     process.exit(await runShare(argv.slice(i + 1), home));
-  } else if (!args.length && argv[i] === "ops") {
+  } else if (!args.length && ["ops", "rules"].includes(argv[i])) {
     args.push(...argv.slice(i));
     break;
   } else if (argv[i] === "--home") {
