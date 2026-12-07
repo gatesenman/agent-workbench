@@ -114,6 +114,15 @@ class Fixture {
     fs.mkdirSync(path.join(this.home, ".agents/skills/host-ops"), { recursive: true });
   }
 
+  personalCommit(commit = "0123456789abcdef0123456789abcdef01234567", sourceType = "github") {
+    const lockPath = path.join(this.home, ".agents/.skill-lock.json");
+    const lock = exists(lockPath) ? this.json(lockPath) : { version: 3, skills: {} };
+    const config = exists(this.operatorConfig) ? this.json(this.operatorConfig) : {};
+    lock.skills[config.personalSkill ?? "example-workbench"] = { source: "example/personal-skills", sourceType, commit,
+      skillPath: `${config.personalSkill ?? "example-workbench"}/SKILL.md` };
+    this.write(lockPath, JSON.stringify(lock));
+  }
+
   fakeCommand(body) {
     const file = path.join(this.home, "fake-skills.mjs");
     this.write(file, body);
@@ -716,6 +725,171 @@ describe("workbench setup", () => {
     assert.deepEqual(read(f.codex), read(f.shared));
   });
 
+  test("personal provenance records the selected canonical skill tree and detects offline drift", () => {
+    const f = new Fixture();
+    const commit = "0123456789abcdef0123456789abcdef01234567";
+    f.write(f.personalFile(), "rules\n");
+    f.write(f.personalFile("workers.d/team.yml"), "team\n");
+    f.personalCommit(commit);
+    f.run("install");
+    const record = f.stateJson().personal;
+    const files = {
+      "AGENTS.md": hex(Buffer.from("rules\n")),
+      "workers.d/team.yml": hex(Buffer.from("team\n")),
+    };
+    const manifest = `AGENTS.md\t${files["AGENTS.md"]}\nworkers.d/team.yml\t${files["workers.d/team.yml"]}\n`;
+    assert.deepEqual(record.files, files);
+    assert.equal(record.schema, 1);
+    assert.equal(record.commit, commit);
+    assert.equal(record.manifest_sha256, hex(Buffer.from(manifest)));
+    assert.match(record.installed_at, /^\d{4}-\d\d-\d\dT.*Z$/);
+    const initialStatus = spawnSync(process.execPath, [path.join(ROOT, "bin", "awb.mjs"), "--home", f.home, "status", "--json"], {
+      encoding: "utf8", env: { ...process.env, XDG_CONFIG_HOME: "" },
+    });
+    assert.equal(initialStatus.status, 0, initialStatus.stderr);
+    assert.deepEqual(JSON.parse(initialStatus.stdout).personal, { commit, manifest_sha256: record.manifest_sha256, local_match: true });
+    const status = () => JSON.parse(f.run("status").stdout);
+
+    fs.unlinkSync(f.personalFile("workers.d/team.yml"));
+    assert.equal(status().personal.local_match, false);
+    f.write(f.personalFile("workers.d/team.yml"), "team\n");
+    f.write(f.personalFile("extra.txt"), "extra\n");
+    assert.equal(status().personal.local_match, false);
+    fs.unlinkSync(f.personalFile("extra.txt"));
+    assert.equal(status().personal.local_match, true);
+
+    f.write(f.personalFile(), "local edit\n");
+    f.run("install");
+    assert.deepEqual(f.stateJson().personal, record, "same-commit install keeps the original baseline");
+    assert.equal(status().personal.local_match, false);
+
+    f.personalCommit("abcdef0123456789abcdef0123456789abcdef01");
+    f.run("install");
+    assert.equal(f.stateJson().personal.commit, "abcdef0123456789abcdef0123456789abcdef01");
+    assert.equal(status().personal.local_match, true);
+  });
+
+  test("personal provenance is additive, supports custom names, and tolerates missing or invalid lock evidence", () => {
+    const legacy = new Fixture();
+    legacy.run("install");
+    assert.equal(Object.hasOwn(legacy.stateJson(), "personal"), false);
+    assert.deepEqual(JSON.parse(legacy.run("status").stdout).personal, {
+      commit: null, manifest_sha256: null, local_match: null,
+    });
+
+    const custom = new Fixture();
+    custom.write(custom.operatorConfig, JSON.stringify({ personalSkill: "custom-profile" }));
+    const root = path.join(custom.home, ".agents/skills/custom-profile");
+    custom.write(path.join(root, "AGENTS.md"), "custom\n");
+    custom.personalCommit("0123456789abcdef0123456789abcdef01234567");
+    custom.run("install");
+    assert.equal(custom.stateJson().personal.commit, "0123456789abcdef0123456789abcdef01234567");
+    assert.equal(JSON.parse(custom.run("status").stdout).personal.local_match, true);
+
+    for (const [sourceType, commit] of [["local", "0123456789abcdef0123456789abcdef01234567"], ["github", "not-a-commit"]]) {
+      const invalid = new Fixture();
+      invalid.write(invalid.personalFile(), "rules\n");
+      invalid.personalCommit(commit, sourceType);
+      invalid.run("install");
+      assert.equal(Object.hasOwn(invalid.stateJson(), "personal"), false);
+      assert.deepEqual(JSON.parse(invalid.run("status").stdout).personal, {
+        commit: null, manifest_sha256: null, local_match: null,
+      });
+    }
+  });
+
+  test("personal provenance follows selected package and native lock identity", () => {
+    const f = new Fixture();
+    f.write(f.personalFile(), "first\n");
+    f.personalCommit();
+    f.run("install");
+    const original = f.stateJson().personal;
+    f.write(f.operatorConfig, JSON.stringify({ personalSkill: "second-profile" }));
+    f.write(path.join(f.home, ".agents/skills/second-profile/AGENTS.md"), "second\n");
+    f.personalCommit();
+    f.run("install");
+    assert.notEqual(f.stateJson().personal.manifest_sha256, original.manifest_sha256);
+    assert.equal(f.stateJson().personal_identity.name, "second-profile");
+
+    const changed = f.stateJson().personal;
+    const lockPath = path.join(f.home, ".agents/.skill-lock.json");
+    const lock = f.json(lockPath);
+    lock.skills["second-profile"].skillPath = "alternate/SKILL.md";
+    f.write(lockPath, JSON.stringify(lock));
+    f.write(path.join(f.home, ".agents/skills/second-profile/AGENTS.md"), "third\n");
+    f.run("install");
+    assert.notEqual(f.stateJson().personal.manifest_sha256, changed.manifest_sha256);
+
+    const pathBaseline = f.stateJson().personal;
+    const updatedLock = f.json(lockPath);
+    updatedLock.skills["second-profile"].source = "another/personal-skills";
+    f.write(lockPath, JSON.stringify(updatedLock));
+    f.write(path.join(f.home, ".agents/skills/second-profile/AGENTS.md"), "fourth\n");
+    f.run("install");
+    assert.notEqual(f.stateJson().personal.manifest_sha256, pathBaseline.manifest_sha256);
+  });
+
+  test("disabled personal skill stays unavailable and unsupported tree entries do not block install", (t) => {
+    const f = new Fixture();
+    f.write(f.personalFile(), "rules\n");
+    f.personalCommit();
+    fs.unlinkSync(f.operatorConfig);
+    f.run("install");
+    assert.equal(Object.hasOwn(f.stateJson(), "personal"), false);
+    assert.deepEqual(JSON.parse(f.run("status").stdout).personal, {
+      commit: null, manifest_sha256: null, local_match: null,
+    });
+
+    const linked = new Fixture();
+    linked.write(linked.personalFile(), "rules\n");
+    linked.personalCommit();
+    const outside = path.join(linked.temporary, "outside.txt");
+    linked.write(outside, "external\n");
+    try {
+      fs.symlinkSync(outside, linked.personalFile("linked.txt"));
+    } catch (error) {
+      if (["EPERM", "EACCES", "ENOSYS", "ENOTSUP"].includes(error.code)) {
+        t.skip(`symlinks unavailable: ${error.code}`);
+        return;
+      }
+      throw error;
+    }
+    linked.run("install");
+    assert.equal(Object.hasOwn(linked.stateJson(), "personal"), false);
+    assert.equal(JSON.parse(linked.run("status").stdout).personal.local_match, null);
+  });
+
+  test("removing the selected package clears previously applied provenance", () => {
+    const f = new Fixture();
+    f.write(f.personalFile(), "rules\n");
+    f.personalCommit();
+    f.run("install");
+    assert.ok(f.stateJson().personal);
+    fs.rmSync(path.join(f.home, ".agents/skills/example-workbench"), { recursive: true });
+    f.run("install");
+    assert.equal(Object.hasOwn(f.stateJson(), "personal"), false);
+    assert.equal(Object.hasOwn(f.stateJson(), "personal_identity"), false);
+  });
+
+  test("failed new-commit install preserves the previous personal baseline", (t) => {
+    const f = new Fixture();
+    f.write(f.personalFile(), "rules\n");
+    f.personalCommit();
+    f.run("install");
+    const baseline = f.stateJson().personal;
+    const shared = read(f.shared);
+    f.write(f.personalFile(), "new package bytes\n");
+    f.personalCommit("abcdef0123456789abcdef0123456789abcdef01");
+    const rename = fs.renameSync;
+    t.mock.method(fs, "renameSync", (source, target) => {
+      if (target === path.join(f.state, "state.json")) throw new Error("fixture: cannot publish state");
+      return rename(source, target);
+    });
+    assert.throws(() => new Setup(f.home).install(), /cannot publish state/);
+    assert.deepEqual(f.stateJson().personal, baseline);
+    assert.deepEqual(read(f.shared), shared);
+  });
+
   test("the selected home configures personal policy and losing it preserves the installed policy", () => {
     const f = new Fixture();
     f.installOrchestration();
@@ -1195,7 +1369,7 @@ describe("workbench setup", () => {
     assert.deepEqual(Object.keys(JSON.parse(machine.stdout)).sort(), [
       "agents", "available_release", "available_template_hash", "available_version", "claude", "codex",
       "codex_hooks", "codex_trust", "hooks", "installed_release", "installed_template_hash", "installed_version",
-      "launcher", "native_settings", "personal_package", "policy_rules_commit", "policy_rules_drift", "private_bytes", "resolved_workers", "shared",
+      "launcher", "native_settings", "personal", "personal_package", "policy_rules_commit", "policy_rules_drift", "private_bytes", "resolved_workers", "shared",
       ...(windows ? ["codex_instructions"] : []),
     ].sort());
     assert.ok(!fs.existsSync(marker), "JSON status does not make a network lookup");
