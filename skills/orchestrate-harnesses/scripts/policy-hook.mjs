@@ -40,6 +40,7 @@ const RULE = {
   workerEnvironmentLink: "worker-environment-link",
   unknownAutomation: "unknown-automation", oneShotJob: "one-shot-job", oneShotState: "one-shot-state", policyError: "policy-error",
   chiefInbox: "chief-inbox", workerSendMode: "worker-send-mode",
+  deferredSendInput: "deferred-send-input",
   antigravityAskQuestion: "antigravity-ask-question",
   ostromConnect: "ostrom-connect",
   ostromCheckpoint: "ostrom-checkpoint",
@@ -104,6 +105,8 @@ const TRANSCRIPT_TAIL_BYTES = 256 * 1024;
 const FOOTER = /(?<![^\n])-- WB_MSG\b[^\n]*/g;
 const FOOTER_FIELD = /\s(kind|id|re)=(\S+)/g;
 const FOOTER_ETA = /\seta=(\S*)/g;
+const DEFERRED_T3_CALL = /^mcp__t3[-_]code__tool_call$/;
+const DEFERRED_SEND_FIELDS = new Set(["threadId", "message", "environmentId", "mode", "freshContext", "outputSchema", "clientRequestId"]);
 
 const isDict = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
 
@@ -355,6 +358,36 @@ function sentMessageId(message) {
 
 function explicitSendEnvironment(input) {
   return typeof input.environmentId === "string" ? input.environmentId.trim() : "";
+}
+
+function deferredSend(tool, args, agy) {
+  // T3 trims the dispatch name, then passes the nested argument object to the tool.
+  const invokesSend = (call) => isDict(call) && typeof call.name === "string" && call.name.trim() === "t3_thread_send";
+  if (agy && tool === "call_mcp_tool" && args.ServerName === "t3-code") {
+    if (args.ToolName === "t3_thread_send") {
+      return { input: args.Arguments, wrap: (input) => ({ Arguments: input }) };
+    }
+    if (args.ToolName === "tool_call" && invokesSend(args.Arguments)) {
+      return { input: args.Arguments.arguments, wrap: (input) => ({
+        Arguments: { ...args.Arguments, arguments: input },
+      }) };
+    }
+  }
+  if (DEFERRED_T3_CALL.test(tool) && invokesSend(args)) {
+    return { input: args.arguments, wrap: (input) => ({ arguments: input }) };
+  }
+}
+
+function validDeferredSend(input) {
+  if (!isDict(input) || !Object.keys(input).every((key) => DEFERRED_SEND_FIELDS.has(key))) return false;
+  const nonblank = (value) => typeof value === "string" && value.trim().length > 0;
+  const { threadId, message, environmentId, mode, freshContext, outputSchema, clientRequestId } = input;
+  return nonblank(threadId) && nonblank(message) && message.trim().length <= 120_000 &&
+    (environmentId == null || nonblank(environmentId)) &&
+    (mode == null || ["auto", "queue", "steer", "restart"].includes(mode)) &&
+    (freshContext == null || typeof freshContext === "boolean") &&
+    (outputSchema == null || isDict(outputSchema)) &&
+    (clientRequestId == null || (nonblank(clientRequestId) && clientRequestId.trim().length <= 256 && clientRequestId.isWellFormed()));
 }
 
 function chiefInboxBlocks(workers, input, identity, parsed, eta) {
@@ -2320,6 +2353,10 @@ async function main() {
       const tool = typeof toolCall.name === "string" ? toolCall.name.replace(/^mcp_t3-code_/, "mcp__t3_code__") : undefined;
       logTool = toolCall.name;
       if (tool === "mcp__t3_code__delegate_task" && !isDict(args.target)) args.target = {};
+      if (tool === "call_mcp_tool" && args.ServerName !== "t3-code") {
+        emitPreToolUse("allow");
+        return;
+      }
       agyThread = await t3Thread(thread);
       logModel ??= agyThread?.model;
       agyManager = antigravityManager(thread, agyThread);
@@ -2680,9 +2717,11 @@ async function main() {
       return;
     }
     const workLimit = agy ? 8 : 5;
+    const wrappedSend = deferredSend(tool, args, agy);
+    const validWrappedSend = wrappedSend && validDeferredSend(wrappedSend.input);
     if (!decision && mainLoop && !managerState.worker && !workApproved() && typeof tool === "string" &&
         !isStartupSkillRead(tool, args, typeof event.cwd === "string" && event.cwd ? event.cwd : process.cwd(), host) &&
-        !isScheduleTask && !COUNT_EXEMPT.test(previewTool ?? (codex ? canonicalTool : tool)) &&
+        !isScheduleTask && !validWrappedSend && !COUNT_EXEMPT.test(previewTool ?? (codex ? canonicalTool : tool)) &&
         !OBSERVATION_COUNT_EXEMPT.test(tool) && !isLocalWakeup && (!agyManagementTool || agyManagementWrite) &&
         !await isObserverThread(workers, event, thread, agy ? undefined : codex ? "codex" : "claudeAgent")) {
       let escalationOverLimit = false;
@@ -2738,27 +2777,32 @@ async function main() {
       reason = managerGateReason(nativeWindowsShell ? "A shell command outside the Windows read allowlist" :
         "A Bash command that changes files or state", stateFile);
     }
-    if (!decision && typeof tool === "string" && tool.endsWith("t3_thread_send")) {
+    if (!decision && wrappedSend && !validWrappedSend) {
+      emitPreToolUse("deny", "Pass valid t3_thread_send arguments as an object in the deferred call.", RULE.deferredSendInput);
+      return;
+    }
+    if (!decision && (wrappedSend || (typeof tool === "string" && tool.endsWith("t3_thread_send")))) {
+      const input = wrappedSend ? wrappedSend.input : args;
       let caller;
       let target;
       const identity = t3Identity();
-      const parsed = readFooter(args?.message);
-      const { eta, advisory } = resolveEta(args?.message, parsed, identity);
-      if (/^(?:mcp__t3_code(?:_direct)?__)?t3_thread_send$/.test(normalizedTool)) {
+      const parsed = readFooter(input?.message);
+      const { eta, advisory } = resolveEta(input?.message, parsed, identity);
+      if (wrappedSend || /^(?:mcp__t3_code(?:_direct)?__)?t3_thread_send$/.test(normalizedTool)) {
         caller = agyThread ?? codexThread;
         if (codex && (sessionEnrolled || !codexTopLevel)) {
           caller = await t3Thread(event.session_id, { sessionDriver: "codex" });
         }
         if (!agy && (!codex || !mainLoop || workerContext)) caller ??= await t3Thread(thread);
         const sendingWorker = !mainLoop || workerContext || caller?.relationship === "subagent";
-        target = typeof args?.threadId === "string" ? args.threadId.trim() : "";
-        if (sendingWorker && target && args.mode !== "queue" && isManagerSendTarget(workers, event, args, target, caller)) {
+        target = typeof input?.threadId === "string" ? input.threadId.trim() : "";
+        if (sendingWorker && target && input.mode !== "queue" && isManagerSendTarget(workers, event, input, target, caller)) {
           role = "worker";
           emitPreToolUse("deny", 'Worker sends to a Manager must use mode: "queue" so they never steer a Manager turn ' +
             'or cancel an open question. Retry with mode: "queue".', RULE.workerSendMode);
           return;
         }
-        if (mainLoop && !workerContext && chiefInboxBlocks(workers, args, identity, parsed, eta)) {
+        if (mainLoop && !workerContext && chiefInboxBlocks(workers, input, identity, parsed, eta)) {
           emitPreToolUse("deny", "Chief PM requires a final WB_MSG footer with kind=decision-request, kind=blocked, kind=alert, " +
             "kind=result with re in Chief PM's WB_MSG ID format, or kind=status with the same re format and a valid UTC ETA " +
             "(YYYY-MM-DDTHH:MMZ). Record routine status and heartbeats in Ostrom or your own thread.", RULE.chiefInbox);
@@ -2766,9 +2810,12 @@ async function main() {
         }
       }
       const defaultRequest = mainLoop && !workerContext && target &&
-        isManagerSendTarget(workers, event, args, target, caller);
-      const stamped = stampFooter(args, workers ? path.dirname(workers) : null, identity, { parsed, eta, defaultRequest });
-      if (stamped) emitUpdate(stamped, { message: stamped.message }, advisory);
+        isManagerSendTarget(workers, event, input, target, caller);
+      const stamped = stampFooter(input, workers ? path.dirname(workers) : null, identity, { parsed, eta, defaultRequest });
+      if (stamped && wrappedSend) {
+        const overwrite = wrappedSend.wrap(stamped);
+        emitUpdate({ ...args, ...overwrite }, overwrite, advisory);
+      } else if (stamped) emitUpdate(stamped, { message: stamped.message }, advisory);
       else if (agy) emitPreToolUse("allow");
       return;
     }

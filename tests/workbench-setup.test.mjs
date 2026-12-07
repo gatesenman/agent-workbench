@@ -230,7 +230,8 @@ describe("workbench setup", () => {
   const previousAntigravityMatcher = `^(${addedAntigravityTools.join("|")}|${managerAntigravityMatcher.slice(2)}`;
   const environmentLinkAntigravityMatcher = `${previousAntigravityMatcher.slice(0, -2)}|(?:mcp_t3-code_)?t3_environment_(?:un)?link)$`;
   const sendAntigravityMatcher = `${environmentLinkAntigravityMatcher.slice(0, -2)}|t3_thread_send)$`;
-  const antigravityMatcher = `${sendAntigravityMatcher.slice(0, -2)}|ask_question)$`;
+  const askAntigravityMatcher = `${sendAntigravityMatcher.slice(0, -2)}|ask_question)$`;
+  const antigravityMatcher = `${askAntigravityMatcher.slice(0, -2)}|mcp_t3-code_tool_call|call_mcp_tool)$`;
   const antigravityGroup = (f) => ({ enabled: true, PreToolUse: [{ matcher: antigravityMatcher, hooks: [{ type: "command",
     command: [path.resolve(process.execPath), path.resolve(f.hook), "--host", "antigravity", "--workers", path.join(f.state, "workers.json")].map(shellQuote).join(" "),
   }] }] });
@@ -247,6 +248,7 @@ describe("workbench setup", () => {
     const expectedGroup = antigravityGroup(f);
     const matcher = new RegExp(f.json(hooksFile)["agent-workbench"].PreToolUse[0].matcher);
     for (const tool of ["run_command", "mcp_t3-code_delegate_task", "mcp_t3-code_t3_thread_send", "mcp_t3-code_t3_thread_list", "mcp_t3-code_t3_thread_read", "t3_thread_send", "ask_question",
+      "mcp_t3-code_tool_call", "call_mcp_tool",
       "write_to_file", "replace_file_content", "multi_replace_file_content", "generate_image", "view_file", "list_dir", "find_by_name", "grep_search",
       "read_url_content", "mcp_t3-code_t3_thread_launch", "mcp_t3-code_t3_thread_configure", "mcp_t3-code_create_threads",
       "mcp_t3-code_schedule_task", "mcp_t3-code_watch_pull_request", "mcp_t3-code_preview_open", "mcp_t3-code_t3_preview_close",
@@ -254,7 +256,7 @@ describe("workbench setup", () => {
       "mcp_t3-code_t3_environment_link", "mcp_t3-code_t3_environment_unlink", "t3_environment_link", "t3_environment_unlink"]) assert.match(tool, matcher);
     for (const tool of ["other_run_command", "mcp_t3-code_delegate_task_extra", "mcp_t3-code_pull_request_read",
       "mcp_other_preview_open", "read_file", "list_directory", "search_directory", "find_file",
-      "mcp_t3-code_t3_environment_links", "t3_environment_links"]) assert.doesNotMatch(tool, matcher);
+      "mcp_t3-code_t3_environment_links", "t3_environment_links", "mcp_other_tool_call"]) assert.doesNotMatch(tool, matcher);
     assert.deepEqual(f.json(hooksFile), {
       foreign: { enabled: true, PreToolUse: [{ matcher: "other", hooks: [{ type: "command", command: "foreign" }] }] },
       "agent-workbench": expectedGroup,
@@ -278,7 +280,7 @@ describe("workbench setup", () => {
   });
 
   for (const matcher of ["run_command", legacyAntigravityMatcher, managerAntigravityMatcher, previousAntigravityMatcher,
-    environmentLinkAntigravityMatcher, sendAntigravityMatcher]) {
+    environmentLinkAntigravityMatcher, sendAntigravityMatcher, askAntigravityMatcher]) {
     test(`explicit install upgrades an unchanged owned Antigravity hook with matcher ${matcher}`, () => {
       const f = new Fixture();
       const workspace = path.join(f.temporary, "workspace");
@@ -2338,7 +2340,7 @@ process.stdout.write(${JSON.stringify(stdout)});
   const codexEnvironmentMatcher = "^mcp__t3_code(?:_direct)?__t3_environment_(?:un)?link$";
   const CODEX_MATCHERS = ["Agent|spawn_agent", "Bash", "mcp__t3_code__delegate_task", "mcp__t3_code__t3_thread_send", "mcp__t3_code__t3_thread_launch", "mcp__t3_code__t3_thread_configure", "mcp__t3_code__schedule_task", "mcp__t3_code__create_threads", "mcp__t3_code__watch_pull_request", "mcp__t3_code__preview_.*", "mcp__t3_code__t3_preview_.*", "mcp__t3_code_direct__(preview_|t3_preview_).*", "^apply_patch$",
     "^mcp__t3_code_direct__(delegate_task|t3_thread_launch|t3_thread_configure|create_threads|schedule_task)$",
-    "^mcp__t3_code_direct__watch_pull_request$", "^exec_command$", "^mcp__t3_code_direct__t3_thread_send$"];
+    "^mcp__t3_code_direct__watch_pull_request$", "^exec_command$", "^mcp__t3_code_direct__t3_thread_send$", "^mcp__t3_code__tool_call$"];
   if (windows) CODEX_MATCHERS.push("^(PowerShell|powershell)$");
   CODEX_MATCHERS.push(codexEnvironmentMatcher);
   const CODEX_LABELS = [...CODEX_MATCHERS, "Stop", "UserPromptSubmit"];
@@ -2379,12 +2381,13 @@ process.stdout.write(${JSON.stringify(stdout)});
     f.run("install");
     const matchers = f.json(f.codexHooksPath).hooks.PreToolUse.map(({ matcher }) => new RegExp(matcher));
     for (const name of ["Bash", "exec_command", "apply_patch", ...(windows ? ["PowerShell", "powershell"] : []), "mcp__t3_code_direct__preview_open",
-      "mcp__t3_code_direct__t3_preview_list", ...["delegate_task", "t3_thread_launch", "t3_thread_configure",
+      "mcp__t3_code_direct__t3_preview_list", "mcp__t3_code__tool_call", ...["delegate_task", "t3_thread_launch", "t3_thread_configure",
         "create_threads", "schedule_task", "watch_pull_request", "t3_thread_send", "t3_environment_link", "t3_environment_unlink"]
         .flatMap((tool) => [`mcp__t3_code__${tool}`, `mcp__t3_code_direct__${tool}`])]) {
       assert.equal(matchers.filter((matcher) => matcher.test(name)).length, 1, name);
     }
-    for (const name of ["mcp__t3_code__t3_environment_links", "mcp__t3_code_direct__t3_environment_links"]) {
+    for (const name of ["mcp__t3_code__t3_environment_links", "mcp__t3_code_direct__t3_environment_links",
+      "mcp__t3_code_direct__tool_call", "mcp__other__tool_call"]) {
       assert.equal(matchers.filter((matcher) => matcher.test(name)).length, 0, name);
     }
   });
