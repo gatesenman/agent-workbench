@@ -77,13 +77,13 @@ test("schedule fixtures deny worker creates and updates", () => {
 });
 
 test("unavailable facts only affect rules that can still match", () => {
-  const unconditional = { ...queue, conditions: [] };
+  const workerSend = { toChief: true, senderRole: "worker", sendMode: "auto" };
   const cases = [
     [[], send, {}, { decision: "allow" }],
     [[routine], send, { intakeEnabled: true }, { decision: "unavailable" }],
     [[routine], send, { intakeEnabled: false }, { decision: "allow" }],
     [[routine], schedule, {}, { decision: "allow" }],
-    [[routine, unconditional], send, {}, { decision: "deny", matches: [{ id: queue.id, reason: queue.reason }] }],
+    [[routine, queue], send, workerSend, { decision: "deny", matches: [{ id: queue.id, reason: queue.reason }] }],
   ];
   for (const [rules, action, facts, expected] of cases) {
     assert.deepEqual(evaluateDenyRules(rules, action, facts), expected);
@@ -97,6 +97,7 @@ test("invalid definitions and supplied facts are rejected", () => {
     [{ ...routine, action: " " }, /invalid deny rule/],
     [{ ...routine, reason: "" }, /invalid deny rule/],
     [{ ...routine, conditions: null }, /invalid deny rule/],
+    [{ ...routine, conditions: [] }, /nonempty conditions array/],
     [{ ...routine, decide: "allow" }, /invalid deny rule/],
     [{ ...routine, conditions: [{ fact: "intakeEnabled", op: "eq" }] }, /invalid condition/],
     [{ ...routine, conditions: [{ fact: "messageKind", op: "regex", value: "status" }] }, /unknown condition operator/],
@@ -106,9 +107,9 @@ test("invalid definitions and supplied facts are rejected", () => {
     [{ ...routine, conditions: [{ fact: "messageKind", op: "in", value: [] }] }, /invalid condition value/],
     [{ ...routine, conditions: [{ fact: "messageKind", op: "in", value: ["status", false] }] }, /invalid condition value/],
   ];
-  const matched = { ...queue, action: schedule, conditions: [] };
+  const facts = { senderRole: "worker", scheduleOperation: "create" };
   for (const [rule, error] of invalidRules) {
-    assert.throws(() => evaluateDenyRules([matched, rule], schedule), error);
+    assert.throws(() => evaluateDenyRules([workerSchedule, rule], schedule, facts), error);
   }
   assert.throws(() => evaluateDenyRules([routine, { ...routine, action: schedule }], send), /duplicate rule ID/);
   assert.throws(() => evaluateDenyRules([routine], send, { kind: "status" }), /unknown fact/);

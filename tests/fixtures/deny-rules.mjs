@@ -41,8 +41,9 @@ export function evaluateDenyRules(rules, action, facts = {}) {
   let unavailable = false;
   for (const rule of rules) {
     if (!hasFields(rule, ["id", "action", "reason", "conditions"]) ||
-        ![rule.id, rule.action, rule.reason].every(isNonemptyString) || !Array.isArray(rule.conditions)) {
-      throw new TypeError("invalid deny rule: expected id, action, reason, and a conditions array");
+        ![rule.id, rule.action, rule.reason].every(isNonemptyString) ||
+        !Array.isArray(rule.conditions) || rule.conditions.length === 0) {
+      throw new TypeError("invalid deny rule: expected id, action, reason, and a nonempty conditions array");
     }
     if (ids.has(rule.id)) throw new TypeError(`duplicate rule ID ${rule.id}`);
     ids.add(rule.id);
