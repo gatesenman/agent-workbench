@@ -29,7 +29,7 @@ const args = process.argv.slice(2);
 fs.appendFileSync(path.join(skills, 'skills-calls'), JSON.stringify(args) + '\\n');
 if (args[0] === 'update') {
   if (process.env.XDG_STATE_HOME) process.exit(2);
-  fs.writeFileSync(path.join(skills, 'workbench-personal', 'workers.yml'), 'defaults: {timeout_s: 800}\\n');
+  fs.writeFileSync(path.join(skills, 'example-workbench', 'workers.yml'), 'defaults: {timeout_s: 800}\\n');
 } else {
   fs.cpSync(process.env.AWB_TEST_SOURCE, path.join(skills, 'workbench-setup'), { recursive: true });
 }
@@ -38,8 +38,11 @@ if (args[0] === 'update') {
 }
 
 function writePersonalWorkers(home) {
+  const config = path.join(home, ".config/agent-workbench");
+  fs.mkdirSync(config, { recursive: true });
+  fs.writeFileSync(path.join(config, "operator.json"), JSON.stringify({ personalSkill: "example-workbench" }));
   const skills = path.join(home, ".agents", "skills");
-  const personal = path.join(skills, "workbench-personal");
+  const personal = path.join(skills, "example-workbench");
   fs.mkdirSync(personal, { recursive: true });
   fs.writeFileSync(path.join(personal, "workers.yml"), "defaults: {unknown: true}\n");
   fs.cpSync(path.join(root, "skills", "orchestrate-harnesses"), path.join(skills, "orchestrate-harnesses"), { recursive: true });
@@ -319,7 +322,7 @@ test("setup skips personal refresh when the skill is absent, then applies and re
   t.after(() => fs.rmSync(f.dir, { recursive: true, force: true }));
   fs.mkdirSync(path.join(f.home, ".agents"));
   fs.writeFileSync(path.join(f.home, ".agents", ".skill-lock.json"), JSON.stringify({
-    version: 3, skills: { "workbench-personal": { source: "private/personal", sourceType: "git" } },
+    version: 3, skills: { "example-workbench": { source: "private/personal", sourceType: "git" } },
   }));
   const result = run(f.home, ["--skills-cmd", f.skillsCmd, "setup"], f.env);
   assert.equal(result.status, 0, result.stderr);
@@ -332,7 +335,8 @@ test("setup skips personal refresh when the skill is absent, then applies and re
   assert.match(localSetup.stdout, /Run awb update or npx @onsager\/awb setup/);
   const uninstall = run(f.home, ["uninstall"], f.env);
   assert.equal(uninstall.status, 0, uninstall.stderr);
-  assert.match(uninstall.stdout, /^Optional: remove the skills with npx skills remove -g /m);
+  assert.ok(uninstall.stdout.includes(`uninstalled from ${f.home}`));
+  assert.doesNotMatch(uninstall.stdout, /npx skills remove -g/);
   assert.doesNotMatch(uninstall.stdout, /npm uninstall -g/);
   for (const command of ["awb", "agent-workbench"]) assert.equal(fs.existsSync(localBin(f.home, command)), false);
 });
@@ -612,14 +616,14 @@ test("setup refreshes a locked personal skill before validating its workers", (t
   t.after(() => fs.rmSync(f.dir, { recursive: true, force: true }));
   writePersonalWorkers(f.home);
   fs.writeFileSync(path.join(f.home, ".agents", ".skill-lock.json"), JSON.stringify({
-    version: 3, skills: { "workbench-personal": { source: "private/personal", sourceType: "git" } },
+    version: 3, skills: { "example-workbench": { source: "private/personal", sourceType: "git" } },
   }));
 
   const setup = run(f.home, ["--skills-cmd", f.skillsCmd, "setup"], { ...f.env, XDG_STATE_HOME: path.join(f.dir, "other-state") });
   assert.equal(setup.status, 0, setup.stderr);
   const calls = skillsCalls(f.home);
   assert.deepEqual(calls.map(([command]) => command), ["add", "update"]);
-  assert.deepEqual(calls[1], ["update", "workbench-personal", "-g", "-y"]);
+  assert.deepEqual(calls[1], ["update", "example-workbench", "-g", "-y"]);
   const workers = run(f.home, ["workers"], f.env);
   assert.equal(workers.status, 0, workers.stderr);
   assert.equal(JSON.parse(workers.stdout).defaults.timeout_s, 800);
@@ -659,13 +663,28 @@ test("status forwards to the installed workbench command", (t) => {
   assert.match(status.stdout, /^\d+ ok$/m);
 });
 
+test("setup rejects a linked operator config parent before invoking the skills CLI", (t) => {
+  const f = fixture();
+  t.after(() => fs.rmSync(f.dir, { recursive: true, force: true }));
+  const source = path.join(f.dir, "operator-config");
+  fs.mkdirSync(source);
+  fs.writeFileSync(path.join(source, "operator.json"), JSON.stringify({ personalSkill: "example-workbench" }));
+  const parent = path.join(f.home, ".config");
+  fs.mkdirSync(parent);
+  fs.symlinkSync(source, path.join(parent, "agent-workbench"), windows ? "junction" : "dir");
+  const result = run(f.home, ["--skills-cmd", f.skillsCmd, "setup"], f.env);
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /unsafe parent directory/);
+  assert.equal(fs.existsSync(path.join(f.home, ".agents", "skills", "skills-calls")), false);
+});
+
 test("uninstalled commands explain how to bootstrap", (t) => {
   const f = fixture();
   t.after(() => fs.rmSync(f.dir, { recursive: true, force: true }));
   for (const args of [["status"], ["status", "--help"]]) {
     const result = run(f.home, args);
     assert.equal(result.status, 1);
-    assert.equal(result.stderr, "awb: not installed; run awb setup (or npx @onsager/awb setup)\n");
+    assert.equal(result.stderr, `awb: not installed in ${f.home}; run awb setup (or npx @onsager/awb setup) with the selected home\n`);
   }
 });
 

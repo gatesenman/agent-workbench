@@ -166,8 +166,15 @@ class Fixture {
     return path.join(this.home, ".codex/hooks.json");
   }
 
+  get operatorConfig() {
+    return path.join(this.home, ".config/agent-workbench/operator.json");
+  }
+
   personalFile(name = "AGENTS.md") {
-    return path.join(this.home, ".agents/skills/workbench-personal", name);
+    if (!fs.existsSync(this.operatorConfig)) {
+      this.write(this.operatorConfig, JSON.stringify({ personalSkill: "example-workbench" }));
+    }
+    return path.join(this.home, ".agents/skills/example-workbench", name);
   }
 }
 
@@ -573,7 +580,7 @@ describe("workbench setup", () => {
     const invalid = spawnSync(process.execPath, [f.script, "unknown"], { encoding: "utf8" });
     assert.equal(invalid.status, 2);
     assert.match(invalid.stderr, /^usage: awb [^\n]+\nawb: error: /);
-    assert.equal(f.run("status", [], false).stderr, "awb: not installed; run awb setup (or npx @onsager/awb setup)\n");
+    assert.equal(f.run("status", [], false).stderr, `awb: not installed in ${f.home}; run awb setup (or npx @onsager/awb setup) with the selected home\n`);
     assert.match(spawnSync(process.execPath, [f.script, "status", "--help"], { encoding: "utf8" }).stdout, /--json/);
     f.run("install");
     assert.equal(f.private().length, 0);
@@ -705,6 +712,56 @@ describe("workbench setup", () => {
     f.run("uninstall");
     assert.deepEqual(read(f.shared), cat("private before\nprivate after", Buffer.from([0x80])));
     assert.deepEqual(read(f.codex), read(f.shared));
+  });
+
+  test("the selected home configures personal policy and losing it preserves the installed policy", () => {
+    const f = new Fixture();
+    f.installOrchestration();
+    const personal = path.join(f.home, ".agents/skills/custom-profile");
+    f.write(f.operatorConfig, JSON.stringify({ personalSkill: "custom-profile" }));
+    f.write(path.join(personal, "workers.yml"), "defaults: {timeout_s: 800}\n");
+    f.run("install", [], true, { XDG_CONFIG_HOME: path.join(f.temporary, "different-config") });
+    const workers = path.join(f.state, "workers.json");
+    const bundle = f.json(workers);
+    assert.equal(bundle.base.defaults.timeout_s, 800);
+    assert.deepEqual(bundle.personalPolicyPaths, ["workers.yml", "workers.d", "automations.yml", "automations.d"]
+      .map((name) => path.join(personal, name)));
+    fs.unlinkSync(f.operatorConfig);
+    const before = f.snapshot();
+    for (const command of ["workers", "install", "update", "status"]) {
+      const result = f.run(command, [], false);
+      assert.match(result.stderr, /set personalSkill in operator.json/);
+      assert.ok(result.stderr.includes(f.operatorConfig));
+      if (command === "status") {
+        assert.match(JSON.parse(result.stdout).personal_package.error, /set personalSkill/);
+      }
+    }
+    assert.deepEqual(f.snapshot(), before);
+  });
+
+  test("refresh requires a selector on legacy installations with only automation policy", () => {
+    const f = new Fixture();
+    f.installOrchestration();
+    f.run("install");
+    const personal = path.join(f.home, ".agents/skills/example-workbench");
+    f.write(path.join(personal, "automations.d/example.yml"), "jobs: []\n");
+    const workers = path.join(f.state, "workers.json");
+    const legacy = f.json(workers);
+    delete legacy.personalPolicyPaths;
+    const bytes = JSON.stringify(legacy);
+    f.write(workers, bytes);
+    const state = f.stateJson();
+    assert.deepEqual(state.personal_files, []);
+    f.write(path.join(f.state, "state.json"), JSON.stringify({ ...state, workers_hash: hex(bytes) }));
+
+    const before = f.snapshot();
+    for (const command of ["workers", "install", "update", "status"]) {
+      assert.match(f.run(command, [], false).stderr, /set personalSkill in operator.json/);
+    }
+    assert.deepEqual(f.snapshot(), before);
+    f.write(f.operatorConfig, JSON.stringify({ personalSkill: "example-workbench" }));
+    f.run("install");
+    assert.ok(f.json(workers).personalPolicyPaths.includes(path.join(personal, "automations.d")));
   });
 
   test("personal block removed with file or package", () => {
@@ -1043,7 +1100,7 @@ describe("workbench setup", () => {
       f.nativeLock();
       const lockPath = path.join(f.home, ".agents/.skill-lock.json");
       const lock = f.json(lockPath);
-      lock.skills["workbench-personal"] = { source: "private/personal", sourceType: "git" };
+      lock.skills["example-workbench"] = { source: "private/personal", sourceType: "git" };
       fs.writeFileSync(lockPath, JSON.stringify(lock));
       const log = path.join(f.home, "calls.json");
       const personal = f.personalFile("workers.yml");
@@ -1054,7 +1111,7 @@ describe("workbench setup", () => {
         (repaired ? `fs.writeFileSync(${JSON.stringify(personal)}, "defaults: {timeout_s: 800}\\n");\n` : ""));
       const before = read(path.join(f.state, "workers.json"));
       const result = f.run("update", ["--skills-cmd", command], repaired);
-      assert.deepEqual(f.json(log), ["update", "host-ops", "workbench-personal", "workbench-setup", "-g", "-y"]);
+      assert.deepEqual(f.json(log), ["update", "example-workbench", "host-ops", "workbench-setup", "-g", "-y"]);
       if (repaired) {
         assert.equal(f.json(path.join(f.state, "workers.json")).base.defaults.timeout_s, 800);
       } else {
@@ -1431,8 +1488,8 @@ describe("workbench setup", () => {
   test("personal worker fragments reject forbidden keys and invalid list entries", () => {
     const f = new Fixture();
     f.installOrchestration();
-    const setup = new Setup(f.home);
     const fragment = f.personalFile("workers.d/example.yml");
+    const setup = new Setup(f.home);
     for (const [config, expected] of [
       [{ profiles: {}, policy: {} }, /unknown keys.*profiles/],
       [{ tiers: {}, policy: {} }, /unknown keys.*tiers/],
@@ -1458,10 +1515,10 @@ describe("workbench setup", () => {
   test("personal worker fragments reject duplicate identities and identify both files", () => {
     const f = new Fixture();
     f.installOrchestration();
-    const setup = new Setup(f.home);
     const personal = f.personalFile("workers.yml");
     const first = f.personalFile("workers.d/a.yml");
     const last = f.personalFile("workers.d/z.yml");
+    const setup = new Setup(f.home);
     const thread = "example-thread";
     const pair = { thread, model: "example/model" };
     const schedule = { thread, name: "Daily check", task_id: "example-task", schedule: { type: "fixed_time", timeOfDay: "09:00" } };
@@ -1490,9 +1547,9 @@ describe("workbench setup", () => {
   test("personal worker fragments refuse symlinks that escape the personal skill", (t) => {
     const f = new Fixture();
     f.installOrchestration();
-    const setup = new Setup(f.home);
     const outside = path.join(f.temporary, "outside.yml");
     const fragment = f.personalFile("workers.d/linked.yml");
+    const setup = new Setup(f.home);
     f.write(outside, "policy: {}\n");
     fs.mkdirSync(path.dirname(fragment), { recursive: true });
     try {
@@ -1526,7 +1583,7 @@ describe("workbench setup", () => {
     f.nativeLock();
     const lockPath = path.join(f.home, ".agents/.skill-lock.json");
     const lock = f.json(lockPath);
-    lock.skills["workbench-personal"] = { source: "private/personal", sourceType: "git" };
+    lock.skills["example-workbench"] = { source: "private/personal", sourceType: "git" };
     f.write(lockPath, JSON.stringify(lock));
     const command = f.fakeCommand('import fs from "node:fs";\n' +
       `fs.writeFileSync(${JSON.stringify(fragment)}, ${JSON.stringify(config("example-refreshed"))});\n`);
@@ -1964,6 +2021,17 @@ process.stdout.write(${JSON.stringify(stdout)});
     f.run("install");
     const installed = f.json(path.join(f.state, "workers.json"));
     assert.deepEqual(installed.base.policy.one_shot_jobs, [job]);
+    assert.deepEqual(installed.base.policy.one_shot_thermal_hosts, []);
+    configure({ policy: { one_shot_jobs: [job], one_shot_thermal_hosts: [job.host] } });
+    f.run("install");
+    assert.deepEqual(f.json(path.join(f.state, "workers.json")).base.policy.one_shot_thermal_hosts, [job.host]);
+    for (const config of [
+      { profiles: { codex: { policy: { one_shot_thermal_hosts: [job.host] } } } },
+      ...[null, job.host, ["example.host"]].map((one_shot_thermal_hosts) => ({ policy: { one_shot_thermal_hosts } })),
+    ]) {
+      configure(config);
+      assert.match(f.run("install", [], false).stderr, /policy\.one_shot_thermal_hosts/);
+    }
     for (const config of [
       { profiles: { codex: { policy: { one_shot_jobs: [job] } } } },
       ...[[job, job], [{ ...job, argv: ["relative"] }], [{ ...job, cwd: "relative" }],

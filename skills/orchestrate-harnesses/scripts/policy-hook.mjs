@@ -1827,15 +1827,33 @@ function resolveJobPath(file, cwd = process.cwd()) {
 }
 
 function protectedJobPath(workers) {
-  const home = os.homedir();
-  const config = process.env.XDG_CONFIG_HOME;
-  const installed = path.join(home, ".local/state/agent-workbench");
-  const personal = path.join(home, ".agents/skills/workbench-personal");
+  const realHome = path.resolve(os.homedir());
+  const statePath = path.join(".local", "state", "agent-workbench");
+  const installedWorkers = workers && path.resolve(workers);
+  const selectedHome = installedWorkers && path.resolve(path.dirname(installedWorkers), "../../..");
+  const home = selectedHome && path.relative(path.join(selectedHome, statePath, "workers.json"), installedWorkers) === ""
+    ? selectedHome : realHome;
+  const config = path.relative(home, realHome) === "" && process.env.XDG_CONFIG_HOME;
+  const installed = path.join(home, statePath);
+  const skills = path.join(home, ".agents/skills");
+  let personalPaths;
+  try {
+    personalPaths = JSON.parse(fs.readFileSync(workers, "utf8")).personalPolicyPaths;
+  } catch {}
+  if (!Array.isArray(personalPaths) || !personalPaths.every((file) => typeof file === "string" && path.isAbsolute(file))) {
+    // Older installed bundles do not record the personal skill. Keep protecting
+    // the policy files in installed skills until the bundle is regenerated.
+    let entries = [];
+    try { entries = fs.readdirSync(skills, { withFileTypes: true }); } catch {}
+    personalPaths = entries.filter((entry) => entry.isDirectory() || entry.isSymbolicLink())
+      .flatMap(({ name }) => ["workers.yml", "workers.d", "automations.yml", "automations.d"]
+        .map((file) => path.join(skills, name, file)));
+  }
   const paths = [workers, path.join(installed, "workers.json"), path.join(installed, "one-shot-claims"),
-    path.join(home, ".agents/skills/orchestrate-harnesses/workers.yml"),
-    path.join(personal, "workers.yml"), path.join(personal, "workers.d"),
-    path.join(personal, "automations.yml"), path.join(personal, "automations.d"),
-    path.join(config && path.isAbsolute(config) ? config : path.join(home, ".config"), "agent-workbench/workers.yml"),
+    path.join(skills, "orchestrate-harnesses/workers.yml"), ...personalPaths,
+    path.join(home, ".config/agent-workbench/operator.json"),
+    path.join(home, ".config/agent-workbench/workers.yml"),
+    config && path.isAbsolute(config) ? path.join(config, "agent-workbench/workers.yml") : null,
   ].filter(Boolean).flatMap((file) => [path.resolve(file), resolveJobPath(file)]).filter(Boolean);
   return (file, cwd, includeAncestor = false) => {
     if (typeof file !== "string" || !file || file.includes("\0")) return false;
