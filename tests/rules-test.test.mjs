@@ -22,6 +22,19 @@ function run({ directory, home }, action = "worker.dispatch") {
   return spawnSync(process.execPath, [cli, "--home", home, "rules", "test", "--action", action, "--fixture", "demo", "--repo", directory], { encoding: "utf8" });
 }
 
+test("the CLI reports the original demo decision without facts", (t) => {
+  const result = run(repository(t));
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(result.stdout.trimEnd().split(/\r?\n/), [
+    "Action: worker.dispatch",
+    "Decision: ask",
+    "Rule: demo-worker-dispatch",
+    "Rationale: user layer",
+    "Origin: built-in demo user layer:1:1",
+    "Dry run only: this result does not authorize or enforce an action.",
+  ]);
+});
+
 test("the CLI reports a tightened decision and both origins", (t) => {
   const repo = repository(t, "version: 1\nrules:\n  - id: demo-worker-dispatch\n    decide: deny\n");
   const result = run(repo);
