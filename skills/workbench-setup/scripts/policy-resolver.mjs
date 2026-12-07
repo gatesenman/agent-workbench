@@ -3,6 +3,11 @@ import { loadRepositoryConfigWithDocument, RepositoryConfigError } from "./repos
 
 const decisions = new Map([["allow", 0], ["ask", 1], ["deny", 2]]);
 
+export function decisionRank(decision) {
+  if (!decisions.has(decision)) throw new TypeError(`unsupported decision ${String(decision)}`);
+  return decisions.get(decision);
+}
+
 function fail(file, message, node, lines) {
   const position = node?.range ? lines.linePos(node.range[0]) : undefined;
   throw new RepositoryConfigError(file, message, { position });
@@ -103,7 +108,7 @@ export function resolveRepositoryPolicy(repositoryRoot, userLayer) {
       const decidePair = fields.get("decide");
       const decide = decidePair && scalar(file, decidePair.value, lines, "decision");
       if (!decisions.has(decide)) fail(file, `unsupported decision ${String(decide)}`, decidePair?.value ?? item, lines);
-      if (decisions.get(decide) < decisions.get(userRule.decide)) {
+      if (decisionRank(decide) < decisionRank(userRule.decide)) {
         fail(file, `repository decision ${decide} loosens user decision ${userRule.decide}`, decidePair.value, lines);
       }
       overrides.set(id, { decide, node: decidePair.value });

@@ -1,4 +1,4 @@
-import { resolveRepositoryPolicy } from "./policy-resolver.mjs";
+import { decisionRank, resolveRepositoryPolicy } from "./policy-resolver.mjs";
 
 export const rulesTestHelp = `Usage: awb rules test --action <name> --fixture demo --repo <path>
 
@@ -20,15 +20,69 @@ const userLayer = Object.freeze({
   policy: Object.freeze({ origin: Object.freeze({ file: "built-in demo user layer", line: 1, column: 1 }) }),
 });
 
-const rank = new Map([["allow", 0], ["ask", 1], ["deny", 2]]);
+// This vocabulary is for trusted callers supplying normalized facts in code.
+const factValues = new Map([
+  ["toChief", new Set([true, false])],
+  ["intakeEnabled", new Set([true, false])],
+  ["messageKind", new Set(["decision-request", "blocked", "alert", "result", "status", "eta", "progress", "ack", "other"])],
+  ["senderRole", new Set(["manager", "worker"])],
+  ["sendMode", new Set(["auto", "queue", "steer", "restart"])],
+  ["scheduleOperation", new Set(["create", "update", "pause"])],
+]);
 
-/** Evaluate exact action matches from a resolved user policy without enforcement. */
-export function evaluateAction(resolvedPolicy, action) {
+function isRecord(value) {
+  return value !== null && typeof value === "object" &&
+    [Object.prototype, null].includes(Object.getPrototypeOf(value));
+}
+
+function matchesConditions(rule, action, facts) {
+  if (rule.conditions === undefined) return rule.action === action;
+  if (!Array.isArray(rule.conditions)) throw new TypeError(`rule ${rule.id} conditions must be an array`);
+
+  let matches = rule.action === action;
+  for (const condition of rule.conditions) {
+    if (!isRecord(condition) || Reflect.ownKeys(condition).length !== 3 ||
+        !["fact", "op", "value"].every((key) => Object.hasOwn(condition, key))) {
+      throw new TypeError(`invalid condition in rule ${rule.id}`);
+    }
+    const { fact, op, value } = condition;
+    if (op !== "eq" && op !== "in") throw new TypeError(`unknown condition operator in rule ${rule.id}`);
+    const allowed = factValues.get(fact);
+    if (!allowed) throw new TypeError(`unknown condition fact in rule ${rule.id}`);
+    const choices = op === "eq" ? [value] : value;
+    if (!Array.isArray(choices) || choices.length === 0 ||
+        [...choices].some((choice) => !allowed.has(choice))) {
+      throw new TypeError(`invalid condition value for ${fact} in rule ${rule.id}`);
+    }
+    if (rule.action !== action) continue;
+    if (!Object.hasOwn(facts, fact)) throw new TypeError(`missing fact ${fact} for action ${action}`);
+    if (!choices.includes(facts[fact])) matches = false;
+  }
+  return matches;
+}
+
+/** Evaluate all matching exact-action rules from a resolved user policy without enforcement. */
+export function evaluateAction(resolvedPolicy, action, facts = {}) {
   if (typeof action !== "string" || action.length === 0) throw new TypeError("action must be a nonempty string");
-  const matches = resolvedPolicy.rules.filter((rule) => rule.action === action);
-  if (matches.length === 0) return { matched: false, action };
-  const winner = matches.reduce((current, candidate) => rank.get(candidate.decide) > rank.get(current.decide) ? candidate : current);
-  return { matched: true, action, rule: winner };
+  if (!isRecord(facts)) throw new TypeError("facts must be a record");
+  for (const fact of Reflect.ownKeys(facts)) {
+    const allowed = factValues.get(fact);
+    if (!allowed) throw new TypeError(`unknown fact ${String(fact)}`);
+    if (!allowed.has(facts[fact])) throw new TypeError(`invalid value for fact ${fact}`);
+  }
+
+  let winner;
+  let winningRank = -1;
+  for (const rule of resolvedPolicy.rules) {
+    const rank = decisionRank(rule.decide);
+    if (!matchesConditions(rule, action, facts)) continue;
+    // A stable ID resolves equal decisions for the single-rule diagnostic.
+    if (rank > winningRank || (rank === winningRank && rule.id < winner.id)) {
+      winner = rule;
+      winningRank = rank;
+    }
+  }
+  return winner ? { matched: true, action, rule: winner } : { matched: false, action };
 }
 
 /** Resolve the built-in exact-action demo layer and evaluate it for a repository. */
