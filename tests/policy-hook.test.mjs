@@ -12,6 +12,7 @@ import { fileURLToPath } from "node:url";
 import { Worker } from "node:worker_threads";
 
 import { windows, writeNodeTool } from "./fixtures/executables.mjs";
+import { evaluateInboxFixture, inboxParityCases } from "./fixtures/inbox-parity.mjs";
 import { workerBundle } from "../skills/workbench-setup/scripts/workbench.mjs";
 
 const sampleMessageRef = (threadSuffix, ordinal) => [threadSuffix, ordinal].join(":");
@@ -200,6 +201,7 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
   }
 
   const sendChief = { environment: "env-1", thread: "chief-thread" };
+  const sendCoordinator = { environment: "coordinator-env", thread: "coordinator-thread" };
   const sendPeer = "manager-peer";
   const sendParent = "manager-parent";
   const sendInput = (threadId, mode) => ({
@@ -223,39 +225,83 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
     assertSendAllowed(sendTool(sendInput(target, "queue")), "queue");
   }
 
+  function sendHarness(host, prefix) {
+    const manager = "example-manager";
+    const worker = "example-worker";
+    const env = { ...t3Env(manager), NODE_OPTIONS: "--disable-warning=ExperimentalWarning",
+      AGENT_WORKBENCH_STATE_HOME: path.join(directory, "state") };
+    configureChief(sendChief, [manager]);
+    mapT3Sessions(env.T3CODE_HOME, manager, { relationshipToParent: null }, ["manager-session"], host);
+    mapT3Sessions(env.T3CODE_HOME, worker, { relationshipToParent: "subagent", parentThreadId: manager }, ["worker-session"], host);
+    const enrolment = path.join(env.AGENT_WORKBENCH_STATE_HOME, "agent-workbench");
+    fs.mkdirSync(enrolment, { recursive: true });
+    fs.writeFileSync(path.join(enrolment, "antigravity-managers.json"), JSON.stringify({ threads: [manager] }));
+    fs.writeFileSync(path.join(enrolment, "codex-managers.json"), JSON.stringify({ sessions: ["manager-session"] }));
+
+    const call = ([name, args], thread = manager, hook_event_name = "PreToolUse", nativeWorker = thread === worker) => {
+      const payload = host === "antigravity" ? { toolCall: { name, args }, lastUserInput: "Review the result." } : {
+        hook_event_name, session_id: thread === manager ? "manager-session" : "worker-session", turn_id: "example-turn",
+        tool_name: name, tool_input: args, ...(nativeWorker && { agent_id: "native-worker" }),
+      };
+      const result = run(JSON.stringify(payload), {
+        env: { ...env, T3CODE_THREAD_ID: thread }, args: ["--workers", workers, "--host", host],
+      });
+      const output = result.stdout ? JSON.parse(result.stdout) : {};
+      return host === "antigravity" ? output : output.hookSpecificOutput ?? {};
+    };
+    if (host !== "antigravity") call([undefined, undefined], manager, "UserPromptSubmit");
+    const direct = (input) => [prefix + "t3_thread_send", input];
+    const dispatch = (input, name = " t3_thread_send ") => [prefix + "tool_call", { name, arguments: input }];
+    return { manager, worker, env, call, direct, dispatch };
+  }
+
+  const updates = (result) => result.overwrite ?? result.updatedInput;
+  const disposition = (result) => result.decision ?? result.permissionDecision;
+  const reason = (result) => result.reason ?? result.permissionDecisionReason;
+
   for (const [host, prefix, limit] of [
     ["claude", "mcp__t3-code__", 5], ["codex", "mcp__t3_code__", 5], ["antigravity", "mcp_t3-code_", 8],
   ]) {
-    test(`${host} deferred T3 sends share direct send stamping, admission and counting`, () => {
-      const manager = "example-manager";
-      const worker = "example-worker";
-      const env = { ...t3Env(manager), NODE_OPTIONS: "--disable-warning=ExperimentalWarning",
-        AGENT_WORKBENCH_STATE_HOME: path.join(directory, "state") };
-      configureChief(sendChief, [manager]);
-      mapT3Sessions(env.T3CODE_HOME, manager, { relationshipToParent: null }, ["manager-session"], host);
-      mapT3Sessions(env.T3CODE_HOME, worker, { relationshipToParent: "subagent", parentThreadId: manager }, ["worker-session"], host);
-      const enrolment = path.join(env.AGENT_WORKBENCH_STATE_HOME, "agent-workbench");
-      fs.mkdirSync(enrolment, { recursive: true });
-      fs.writeFileSync(path.join(enrolment, "antigravity-managers.json"), JSON.stringify({ threads: [manager] }));
-      fs.writeFileSync(path.join(enrolment, "codex-managers.json"), JSON.stringify({ sessions: ["manager-session"] }));
+    test(`${host} direct and deferred sends compare the inbox fixture with the guard`, () => {
+      const { manager, worker, call, direct, dispatch } = sendHarness(host, prefix);
+      const denialReasons = { admission: /Chief PM requires/, routine: /in your Ostrom lane record/, mode: /Retry with mode: "queue"/ };
+      for (const fixture of inboxParityCases(sendChief, sendCoordinator)) {
+        const { input, intake, role, kind, denial, metadataGap, name, reference, eta, forwardMode = input.mode } = fixture;
+        configureChief(sendChief, [manager], intake);
+        const candidate = evaluateInboxFixture({ input, chief: sendChief, intake, localEnvironment: "env-1", role, kind });
+        for (const [transport, wrap] of [["direct", direct], ["deferred", dispatch]]) {
+          const label = `${transport}: ${name}`;
+          const result = call(wrap(input), role === "worker" ? worker : manager);
+          const denied = disposition(result) === "deny";
+          assert.equal(denied, Boolean(denial), label);
+          if (metadataGap) {
+            // The shared vocabulary has the raw kind but cannot express finality, correlation or ETA validity.
+            assert.equal(candidate.denied, false, label);
+          } else {
+            assert.equal(candidate.denied, denied, label);
+          }
+          const update = updates(result);
+          if (denied) {
+            assert.match(reason(result), denialReasons[denial], label);
+            assert.equal(update, undefined, label);
+            continue;
+          }
+          const patch = transport === "direct" ? update : update?.arguments;
+          const forwarded = { ...input, ...patch };
+          assert.equal(forwarded.threadId, input.threadId, label);
+          assert.equal(forwarded.environmentId, input.environmentId, label);
+          assert.equal(forwarded.mode, forwardMode, label);
+          if (reference) assert.ok(forwarded.message.includes(` re=${reference}`), label);
+          if (eta) assert.ok(forwarded.message.endsWith(` eta=${eta}`), label);
+          // Queue delivery is a fixture projection. The evaluator only decides admission.
+          assert.equal(candidate.intakeEnabled ? "queue" : input.mode, forwardMode, label);
+          if (forwardMode !== input.mode) assert.equal(patch?.mode, forwardMode, label);
+        }
+      }
+    });
 
-      const call = ([name, args], thread = manager, hook_event_name = "PreToolUse", nativeWorker = thread === worker) => {
-        const payload = host === "antigravity" ? { toolCall: { name, args }, lastUserInput: "Review the result." } : {
-          hook_event_name, session_id: thread === manager ? "manager-session" : "worker-session", turn_id: "example-turn",
-          tool_name: name, tool_input: args, ...(nativeWorker && { agent_id: "native-worker" }),
-        };
-        const result = run(JSON.stringify(payload), {
-          env: { ...env, T3CODE_THREAD_ID: thread }, args: ["--workers", workers, "--host", host],
-        });
-        const output = result.stdout ? JSON.parse(result.stdout) : {};
-        return host === "antigravity" ? output : output.hookSpecificOutput ?? {};
-      };
-      if (host !== "antigravity") call([undefined, undefined], manager, "UserPromptSubmit");
-      const direct = (input) => [prefix + "t3_thread_send", input];
-      const dispatch = (input, name = " t3_thread_send ") => [prefix + "tool_call", { name, arguments: input }];
-      const updates = (result) => result.overwrite ?? result.updatedInput;
-      const disposition = (result) => result.decision ?? result.permissionDecision;
-      const reason = (result) => result.reason ?? result.permissionDecisionReason;
+    test(`${host} deferred T3 sends share direct send stamping, admission and counting`, () => {
+      const { manager, worker, env, call, direct, dispatch } = sendHarness(host, prefix);
       const referral = sampleMessageRef(sendChief.thread.slice(-8), "42");
       const input = {
         threadId: sendChief.thread, environmentId: sendChief.environment, mode: "steer", clientRequestId: "example-request",
@@ -302,7 +348,7 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
         assert.deepEqual(workerQueue, expected({ ...input, threadId: manager, mode: "queue", message: workerMessage }));
       }
 
-      const coordinator = { environment: "coordinator-env", thread: "coordinator-thread" };
+      const coordinator = sendCoordinator;
       const toCoordinator = { ...input, threadId: coordinator.thread, environmentId: coordinator.environment };
       const routineStatus = "Lane update.\n\n-- WB_MSG kind=status";
       const { environmentId: omitted, ...localChief } = input;
