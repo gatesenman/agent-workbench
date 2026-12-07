@@ -266,36 +266,32 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       const { manager, worker, call, direct, dispatch } = sendHarness(host, prefix);
       const denialReasons = { admission: /Chief PM requires/, routine: /in your Ostrom lane record/, mode: /Retry with mode: "queue"/ };
       for (const fixture of inboxParityCases(sendChief, sendCoordinator)) {
-        const { input, intake, role, kind, denial, metadataGap, name, reference, eta, forwardMode = input.mode } = fixture;
+        const { input, intake, role, messageFacts, denial, name, reference, eta, forwardMode = input.mode } = fixture;
         configureChief(sendChief, [manager], intake);
-        const candidate = evaluateInboxFixture({ input, chief: sendChief, intake, localEnvironment: "env-1", role, kind });
+        const candidate = evaluateInboxFixture({ input, chief: sendChief, intake, localEnvironment: "env-1", role, messageFacts });
         for (const [transport, wrap] of [["direct", direct], ["deferred", dispatch]]) {
           const label = `${transport}: ${name}`;
           const result = call(wrap(input), role === "worker" ? worker : manager);
-          const denied = disposition(result) === "deny";
-          assert.equal(denied, Boolean(denial), label);
-          if (metadataGap) {
-            // The shared vocabulary has the raw kind but cannot express finality, correlation or ETA validity.
-            assert.equal(candidate.denied, false, label);
-          } else {
-            assert.equal(candidate.denied, denied, label);
-          }
+          const guardDecision = disposition(result) ?? "allow";
+          assert.equal(candidate.decision, guardDecision, `${label} (fixture vs. guard)`);
+          assert.equal(guardDecision, denial ? "deny" : "allow", label);
           const update = updates(result);
-          if (denied) {
+          if (guardDecision === "deny") {
             assert.match(reason(result), denialReasons[denial], label);
             assert.equal(update, undefined, label);
             continue;
           }
-          const patch = transport === "direct" ? update : update?.arguments;
-          const forwarded = { ...input, ...patch };
-          assert.equal(forwarded.threadId, input.threadId, label);
-          assert.equal(forwarded.environmentId, input.environmentId, label);
-          assert.equal(forwarded.mode, forwardMode, label);
-          if (reference) assert.ok(forwarded.message.includes(` re=${reference}`), label);
-          if (eta) assert.ok(forwarded.message.endsWith(` eta=${eta}`), label);
-          // Queue delivery is a fixture projection. The evaluator only decides admission.
-          assert.equal(candidate.intakeEnabled ? "queue" : input.mode, forwardMode, label);
-          if (forwardMode !== input.mode) assert.equal(patch?.mode, forwardMode, label);
+          let forwarded = input;
+          if (update) {
+            if (transport === "deferred") forwarded = update.arguments;
+            else forwarded = host === "antigravity" ? { ...input, ...update } : update;
+          }
+          const { message, ...args } = forwarded;
+          const { message: originalMessage, ...originalArgs } = input;
+          assert.deepEqual(args, { ...originalArgs, ...(forwardMode !== undefined && { mode: forwardMode }) }, label);
+          assert.equal(message.split("\n\n", 1)[0], originalMessage.split("\n\n", 1)[0], label);
+          if (reference) assert.ok(message.includes(` re=${reference}`), label);
+          if (eta) assert.ok(message.endsWith(` eta=${eta}`), label);
         }
       }
     });
