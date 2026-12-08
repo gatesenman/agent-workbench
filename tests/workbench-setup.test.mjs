@@ -1369,7 +1369,10 @@ describe("workbench setup", () => {
     assert.deepEqual(Object.keys(JSON.parse(machine.stdout)).sort(), [
       "agents", "available_release", "available_template_hash", "available_version", "claude", "codex",
       "codex_hooks", "codex_trust", "hooks", "installed_release", "installed_template_hash", "installed_version",
-      "launcher", "native_settings", "personal", "personal_package", "policy_rules_commit", "policy_rules_drift", "private_bytes", "resolved_workers", "shared",
+      "identity_mode", "identity_mode_state", "launcher", "native_settings", "personal", "personal_package",
+      "policy_rules_commit", "policy_rules_drift", "private_bytes", "resolved_workers", "roster",
+      "roster_enrolment_warning", "roster_last_attempt_at", "roster_last_failure", "roster_last_success_at",
+      "roster_shadow", "roster_stale", "shared",
       ...(windows ? ["codex_instructions"] : []),
     ].sort());
     assert.ok(!fs.existsSync(marker), "JSON status does not make a network lookup");

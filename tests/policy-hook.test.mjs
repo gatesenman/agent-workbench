@@ -244,20 +244,32 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
           fs.mkdirSync(path.dirname(file), { recursive: true });
           fs.writeFileSync(file, JSON.stringify({ threads: [manager] }));
         }
-        const input = { threadId: chief, environmentId: "env-1", mode: "queue", message: "Routine update." };
-        const event = host === "antigravity" ? { toolCall: { name: "mcp_t3-code_t3_thread_send", args: input } } : {
-          hook_event_name: "PreToolUse", session_id: host === "codex" ? `session-${manager}` : manager,
-          ...(name === "claude-deferred" ? { agent_id: null } : {}),
-          tool_name: name === "claude-deferred" ? "mcp__t3_code_direct__t3_thread_send" : "mcp__t3_code__t3_thread_send",
-          tool_input: input,
-        };
-        const result = run(JSON.stringify(event), { env, args: ["--workers", workers, "--host", host] });
-        const output = JSON.parse(result.stdout);
-        const reason = host === "antigravity" ? output.reason : output.hookSpecificOutput.permissionDecisionReason;
-        assert.equal(host === "antigravity" ? output.decision : output.hookSpecificOutput.permissionDecision, "deny", `${state}/${name}`);
-        assert.match(reason, /^Chief PM requires a final WB_MSG footer/, `${state}/${name}: ${reason}`);
-        if (firstDenial === undefined) firstDenial = reason;
-        else assert.equal(reason, firstDenial, `${state}/${name} must retain the Chief PM admission denial as the first denial`);
+        for (const [environmentId, mode, message] of [
+          ["env-1", "queue", "Routine update."],
+          ["env-1", "auto", "Routine update."],
+          ["env-1", "queue", "Please decide.\n\n-- WB_MSG kind=decision-request re=previous"],
+          ["env-other", "queue", "Routine update."],
+        ]) {
+          const input = { threadId: chief, environmentId, mode, message };
+          const event = host === "antigravity" ? { toolCall: { name: "mcp_t3-code_t3_thread_send", args: input } } : {
+            hook_event_name: "PreToolUse", session_id: host === "codex" ? `session-${manager}` : manager,
+            ...(name === "claude-deferred" ? { agent_id: null } : {}),
+            tool_name: name === "claude-deferred" ? "mcp__t3_code_direct__t3_thread_send" : "mcp__t3_code__t3_thread_send",
+            tool_input: input,
+          };
+          const result = run(JSON.stringify(event), { env, args: ["--workers", workers, "--host", host] });
+          const output = JSON.parse(result.stdout);
+          const reason = host === "antigravity" ? output.reason : output.hookSpecificOutput.permissionDecisionReason;
+          const decision = host === "antigravity" ? output.decision : output.hookSpecificOutput.permissionDecision;
+          if (environmentId === "env-other") {
+            assert.notEqual(decision, "deny", `${state}/${name}: unrelated environment must retain legacy behavior`);
+            continue;
+          }
+          assert.equal(decision, "deny", `${state}/${name}/${mode}/${message}`);
+          assert.match(reason, /^Chief PM requires a final WB_MSG footer/, `${state}/${name}: ${reason}`);
+          if (firstDenial === undefined) firstDenial = reason;
+          else assert.equal(reason, firstDenial, `${state}/${name} must retain the Chief PM admission denial as the first denial`);
+        }
       }
     }
   });
@@ -283,6 +295,33 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
     const output = invoke(JSON.stringify(event), env);
     assert.equal(output.permissionDecision, "deny");
     assert.match(output.permissionDecisionReason, /^Chief PM requires a final WB_MSG footer/);
+  });
+
+  test("hook roster state follows AGENT_WORKBENCH_STATE_HOME before XDG_STATE_HOME", () => {
+    const chief = "state-root-chief";
+    configureChief({ environment: "env-1", thread: chief }, []);
+    for (const [name, env] of [
+      ["agent", { AGENT_WORKBENCH_STATE_HOME: path.join(directory, "agent-state"), XDG_STATE_HOME: path.join(directory, "xdg-state") }],
+      ["xdg", { AGENT_WORKBENCH_STATE_HOME: "", XDG_STATE_HOME: path.join(directory, "xdg-only") }],
+      ["home", { AGENT_WORKBENCH_STATE_HOME: "", XDG_STATE_HOME: "", HOME: path.join(directory, "home-fallback") }],
+    ]) {
+      const selected = env.AGENT_WORKBENCH_STATE_HOME || env.XDG_STATE_HOME;
+      const selectedDir = selected ? path.join(selected, "agent-workbench") : path.join(env.HOME, ".local/state/agent-workbench");
+      fs.mkdirSync(selectedDir, { recursive: true });
+      fs.writeFileSync(path.join(selectedDir, "identity-mode.json"), JSON.stringify({ mode: "roster" }));
+      if (name === "agent") {
+        const xdgDir = path.join(env.XDG_STATE_HOME, "agent-workbench");
+        fs.mkdirSync(xdgDir, { recursive: true });
+        fs.writeFileSync(path.join(xdgDir, "identity-mode.json"), JSON.stringify({ mode: "legacy" }));
+      }
+      const manager = `state-root-${name}-manager`;
+      const event = { hook_event_name: "PreToolUse", session_id: manager, tool_name: "mcp__t3_code__t3_thread_send",
+        tool_input: { threadId: chief, environmentId: "env-1", mode: "queue",
+          message: "Please decide.\n\n-- WB_MSG kind=decision-request re=previous" } };
+      const output = invoke(JSON.stringify(event), { ...t3Env(manager), ...env, NODE_OPTIONS: "--disable-warning=ExperimentalWarning" });
+      assert.equal(output.permissionDecision, "deny", `${name} selected roster mode`);
+      assert.match(output.permissionDecisionReason, /^Chief PM requires a final WB_MSG footer/);
+    }
   });
 
   test("roster Manager send checks preserve lineage across Claude, Codex, and Antigravity", () => {

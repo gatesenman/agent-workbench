@@ -9,7 +9,7 @@ import { denialLane, denialModel } from "./denial-metadata.mjs";
 import { shadowSignWbMsg } from "./wb-msg-signing.mjs";
 import { CONFIG_MISSING, delegateTier, resolvePath, selectWorkerProfile, t3HasActiveBackgroundWork, t3Thread, topLevelT3Thread, t3WorkerTier } from "./worker-context.mjs";
 import { decodeRosterSnapshot } from "../../workbench-setup/scripts/roster-snapshot.mjs";
-import { readIdentityMode } from "../../workbench-setup/scripts/roster-sync.mjs";
+import { readIdentityMode, rosterStateDirectory } from "../../workbench-setup/scripts/roster-sync.mjs";
 
 const [nodeMajor, nodeMinor] = process.versions.node.split(".").map(Number);
 if (nodeMajor < 22 || (nodeMajor === 22 && nodeMinor < 20)) {
@@ -1564,8 +1564,7 @@ function openAuditFile(file) {
 }
 
 function policyStateDirectory() {
-  const root = process.env.AGENT_WORKBENCH_STATE_HOME || process.env.XDG_STATE_HOME || path.join(os.homedir(), ".local", "state");
-  return path.join(root, "agent-workbench");
+  return rosterStateDirectory(os.homedir());
 }
 
 function readLocalStateBytes(file, limit) {
@@ -2928,8 +2927,7 @@ async function main() {
           (roster.mode === "roster" && !rosterChiefLane && targetsInbox(legacyChief, target, environment));
         const coordinator = policy.inbox_intake?.coordinator;
         queueInbox = Boolean(coordinator && (toChief || targetsInbox(coordinator, target, environment)));
-        if (roster.explicitRosterUnavailable && target === legacyChief?.thread &&
-            !chiefInboxAdmits(legacyChief, parsed, resolveEta(input?.message, parsed, identity).eta, !queueInbox)) {
+        if (roster.explicitRosterUnavailable && targetsInbox(legacyChief, target, environment)) {
           emitPreToolUse("deny", denyChiefAdmission(), RULE.chiefInbox);
           return;
         }

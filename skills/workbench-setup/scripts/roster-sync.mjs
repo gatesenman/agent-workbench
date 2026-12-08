@@ -1,10 +1,16 @@
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { decodeRosterSnapshot, compareRosterSnapshots } from "./roster-snapshot.mjs";
 
 const MAX_BYTES = 40 * 1024;
-const stateRoot = (home) => path.join(home, ".local/state/agent-workbench");
+export function rosterStateDirectory(home = os.homedir(), env = process.env) {
+  const base = env.AGENT_WORKBENCH_STATE_HOME || env.XDG_STATE_HOME || path.join(home, ".local", "state");
+  const resolved = path.resolve(base);
+  return path.basename(resolved) === "agent-workbench" ? resolved : path.join(resolved, "agent-workbench");
+}
+const stateRoot = (home) => rosterStateDirectory(home);
 const rosterPath = (home) => path.join(stateRoot(home), "roster.json");
 const recordPath = (home) => path.join(stateRoot(home), "roster-status.json");
 const modePath = (home) => path.join(stateRoot(home), "identity-mode.json");
@@ -35,6 +41,11 @@ function atomic(file, bytes) {
 function readRecord(home) {
   try { return JSON.parse(readBounded(recordPath(home), 64 * 1024).toString("utf8")); }
   catch { return {}; }
+}
+
+function localFilePresent(file) {
+  try { fs.lstatSync(file); return true; }
+  catch (error) { if (error.code === "ENOENT") return false; throw error; }
 }
 
 export function readLocalRoster(home) {
@@ -72,8 +83,8 @@ export function readIdentityMode(file) {
   }
 }
 
-export function identityMode(home, stateDirectory = stateRoot(home)) {
-  return readIdentityMode(path.join(stateDirectory, "agent-workbench", "identity-mode.json")).mode;
+export function identityMode(home) {
+  return readIdentityMode(modePath(home)).mode;
 }
 
 export function setIdentityMode(home, mode) {
@@ -82,9 +93,14 @@ export function setIdentityMode(home, mode) {
   atomic(modePath(home), Buffer.from(JSON.stringify({ mode, updated_at: new Date().toISOString() }) + "\n"));
 }
 
-export function syncRoster(home, { run = spawnSync, now = () => new Date().toISOString(), t3Home } = {}) {
+export function syncRoster(home, { run = spawnSync, now = () => new Date().toISOString(), t3Home, recordFailure = true } = {}) {
   const previous = readRecord(home);
+  const rosterFile = rosterPath(home);
+  let rosterPresent = false;
+  try { fs.lstatSync(rosterFile); rosterPresent = true; }
+  catch (error) { if (error.code !== "ENOENT") throw error; }
   const accepted = readLocalRoster(home);
+  if (rosterPresent && !accepted) throw new Error("local roster snapshot is present but invalid; refusing to overwrite it");
   const etag = accepted ? `"ostrom-roster-v1-${accepted.snapshot.generation}"` : undefined;
   const args = ["roster", "snapshot", ...(etag ? ["--if-none-match", etag] : [])];
   const result = run("ostrom", args, { encoding: null, timeout: 5000, maxBuffer: MAX_BYTES + 1, windowsHide: true });
@@ -119,6 +135,9 @@ export function syncRoster(home, { run = spawnSync, now = () => new Date().toISO
     const bytes = Buffer.from(result.stdout ?? []);
     if (bytes.length > MAX_BYTES) throw new Error("snapshot exceeds the 40 KB limit");
     const candidate = decodeRosterSnapshot(bytes);
+    if (Number.isSafeInteger(previous.generation) && candidate.snapshot.generation < previous.generation) {
+      throw new Error(`roster generation rollback: ${candidate.snapshot.generation} is older than last accepted generation ${previous.generation}`);
+    }
     const comparison = accepted ? compareRosterSnapshots(accepted, candidate) : "newer";
     if (comparison !== "identical") {
       backupAndWrite(rosterPath(home), bytes);
@@ -132,7 +151,7 @@ export function syncRoster(home, { run = spawnSync, now = () => new Date().toISO
       if (item.old) atomic(item.file, item.old);
       else { try { fs.unlinkSync(item.file); } catch {} }
     }
-    atomic(recordPath(home), Buffer.from(JSON.stringify({ ...previous, last_attempt_at: attempted, last_failure: error.message }) + "\n"));
+    if (recordFailure) atomic(recordPath(home), Buffer.from(JSON.stringify({ ...previous, last_attempt_at: attempted, last_failure: error.message }) + "\n"));
   }
   throw failure;
 }
@@ -165,7 +184,7 @@ export function rosterStatus(home, now = Date.now(), { t3Home } = {}) {
     identity_mode_state: identity.state,
     ...(identity.error ? { identity_mode_error: identity.error } : {}),
     roster: roster ? { state: "valid", generation: roster.snapshot.generation } :
-      { state: fs.existsSync(rosterPath(home)) ? "invalid" : "missing" },
+      { state: localFilePresent(rosterPath(home)) ? "invalid" : "missing" },
     roster_last_success_at: record.synced_at ?? null,
     roster_last_attempt_at: record.last_attempt_at ?? null,
     roster_last_failure: record.last_failure ?? null,

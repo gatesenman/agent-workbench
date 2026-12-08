@@ -20,7 +20,7 @@ import { CLAUDE_T3_SEND_MATCHER } from "./claude-hook-matchers.mjs";
 import { runDecide } from "./decide.mjs";
 import { runTriageReport, triageHelp } from "./prompt-triage.mjs";
 import { validateRules } from "./typed-rules.mjs";
-import { identityMode, readLocalRoster, rosterStatus, setIdentityMode, syncRoster as runRosterSync } from "./roster-sync.mjs";
+import { identityMode, readLocalRoster, rosterStateDirectory, rosterStatus, setIdentityMode, syncRoster as runRosterSync } from "./roster-sync.mjs";
 
 const [nodeMajor, nodeMinor] = process.versions.node.split(".").map(Number);
 if (nodeMajor < 22 || (nodeMajor === 22 && nodeMinor < 20)) {
@@ -1223,6 +1223,7 @@ export class Setup {
     this.launcher = at(".local/bin", "agent-workbench" + extension);
     this.awbLauncher = at(".local/bin", "awb" + extension);
     this.root = workbenchStateDir(this.home);
+    this.rosterRoot = rosterStateDirectory(this.home);
     this.statePath = path.join(this.root, "state.json");
     this.script = at(".agents/skills/workbench-setup/scripts/workbench.mjs");
     this.template = path.join(path.dirname(this.script), "../assets/AGENTS.md");
@@ -2226,32 +2227,56 @@ export class Setup {
   }
 
   // Atomic mkdir lock holding the owner pid. A lock whose owner is gone is stale and removed.
-  withLock(action) {
-    mkdirLeaf(this.root, 0o700);
+  withLock(action, lockPath = this.lockPath) {
+    mkdirLeaf(path.dirname(lockPath), 0o700);
     for (let attempt = 0; ; attempt++) {
       try {
-        fs.mkdirSync(this.lockPath, { mode: 0o700 });
+        fs.mkdirSync(lockPath, { mode: 0o700 });
         break;
       } catch (error) {
         if (error.code !== "EEXIST") throw error;
-        if (attempt > 0 || !reclaimStaleLock(this.lockPath)) {
+        if (attempt > 0 || !reclaimStaleLock(lockPath)) {
           throw new Conflict("another awb operation holds the lock; wait for it to finish, then rerun the command");
         }
       }
     }
     try {
-      fs.writeFileSync(path.join(this.lockPath, "pid"), String(process.pid));
+      fs.writeFileSync(path.join(lockPath, "pid"), String(process.pid));
       return action();
     } finally {
-      releaseLock(this.lockPath);
+      releaseLock(lockPath);
     }
   }
 
-  syncRoster() {
-    for (const name of ["roster.json", "roster-status.json", "identity-mode.json", "roster-codex-managers.json", "roster-antigravity-managers.json"]) {
-      inspect(path.join(this.root, name), this.home);
+  prepareRosterRoot() {
+    const root = path.resolve(this.rosterRoot);
+    const parsed = path.parse(root).root;
+    const parts = root.slice(parsed.length).split(path.sep).filter(Boolean);
+    let current = parsed;
+    for (const part of parts) {
+      current = path.join(current, part);
+      try {
+        const info = fs.lstatSync(current);
+        if (info.isSymbolicLink() || !info.isDirectory()) throw new Conflict(`unsafe roster state directory: ${current}`);
+      } catch (error) {
+        if (error.code !== "ENOENT") throw error;
+      }
     }
-    return runRosterSync(this.home);
+    fs.mkdirSync(root, { recursive: true, mode: 0o700 });
+    const info = fs.lstatSync(root);
+    const uid = typeof process.getuid === "function" ? process.getuid() : undefined;
+    if (info.isSymbolicLink() || !info.isDirectory() || (uid !== undefined && info.uid !== uid)) {
+      throw new Conflict(`roster state directory must be an owned directory: ${root}`);
+    }
+    fs.chmodSync(root, 0o700);
+  }
+
+  syncRoster({ recordFailure = true } = {}) {
+    this.prepareRosterRoot();
+    for (const name of ["roster.json", "roster-status.json", "identity-mode.json", "roster-codex-managers.json", "roster-antigravity-managers.json"]) {
+      inspect(path.join(this.rosterRoot, name), this.rosterRoot);
+    }
+    return runRosterSync(this.home, { recordFailure });
   }
 
   backup(name, target) {
@@ -2560,12 +2585,15 @@ export class Setup {
     }
     if (this.isRealHome && !onPath) this.printPathHint(name);
     refreshAntigravityWorkspaces(this, { skipWorkspace });
-    try {
-      const result = this.withLock(() => this.syncRoster());
-      console.log(`roster sync accepted generation ${result.generation}`);
-    } catch (error) {
-      if (error.message !== "ostrom executable is missing from PATH" || identityMode(this.home) !== "legacy" || readLocalRoster(this.home)) {
-        console.warn(`warning: roster sync failed: ${error.message}`);
+    if (whichAll("ostrom").length || identityMode(this.home) !== "legacy" || readLocalRoster(this.home)) {
+      try {
+        this.prepareRosterRoot();
+        const result = this.withLock(() => this.syncRoster({ recordFailure: false }), path.join(this.rosterRoot, "lock.d"));
+        console.log(`roster sync accepted generation ${result.generation}`);
+      } catch (error) {
+        if (error.message !== "ostrom executable is missing from PATH" || identityMode(this.home) !== "legacy" || readLocalRoster(this.home)) {
+          console.warn(`warning: roster sync failed: ${error.message}`);
+        }
       }
     }
     if (fromSetup) this.status({ internalSetup: true });
@@ -3215,7 +3243,8 @@ export async function main(argv = process.argv.slice(2)) {
     if (args.command === "version") { console.log(RELEASE); return 0; }
     if (args.command === "sync") {
       const setup = new Setup(args.home);
-      const result = setup.withLock(() => setup.syncRoster());
+      setup.prepareRosterRoot();
+      const result = setup.withLock(() => setup.syncRoster(), path.join(setup.rosterRoot, "lock.d"));
       console.log(`roster ${result.unchanged ? "unchanged" : "accepted"} at generation ${result.generation}`);
       return 0;
     }
@@ -3225,11 +3254,12 @@ export async function main(argv = process.argv.slice(2)) {
         throw new Conflict("usage: awb mode <legacy|shadow|roster>");
       }
       const setup = new Setup(args.home);
+      setup.prepareRosterRoot();
       setup.withLock(() => {
-        inspect(path.join(setup.root, "identity-mode.json"), setup.home);
-        inspect(path.join(setup.root, "roster.json"), setup.home);
+        inspect(path.join(setup.rosterRoot, "identity-mode.json"), setup.rosterRoot);
+        inspect(path.join(setup.rosterRoot, "roster.json"), setup.rosterRoot);
         setIdentityMode(setup.home, mode);
-      });
+      }, path.join(setup.rosterRoot, "lock.d"));
       console.log(`lane identity mode: ${mode}`);
       return 0;
     }

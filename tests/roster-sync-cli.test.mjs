@@ -68,3 +68,59 @@ test("public awb mode command writes selected-home identity state", () => {
     fs.rmSync(home, { recursive: true, force: true });
   }
 });
+
+test("public sync and mode use one roster directory with environment precedence", () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "awb-state-root-cli-"));
+  const installed = path.join(home, ".agents/skills/workbench-setup/scripts");
+  fs.mkdirSync(path.dirname(installed), { recursive: true });
+  fs.cpSync(INSTALLED_SCRIPTS, installed, { recursive: true });
+  const agentRoot = path.join(home, "agent-state");
+  const xdgRoot = path.join(home, "xdg-state");
+  const bin = path.join(home, "bin");
+  fs.mkdirSync(bin);
+  const syncBytes = makeSnapshot(2);
+  writeNodeTool(bin, "ostrom", `process.stdout.write(Buffer.from(${JSON.stringify(syncBytes.toString("base64"))}, "base64"));\n`);
+  const run = (args, extra = {}) => spawnSync(process.execPath, [CLI, "--home", home, ...args], {
+    encoding: "utf8", env: { ...process.env, PATH: [bin, path.dirname(process.execPath)].join(path.delimiter),
+      AGENT_WORKBENCH_STATE_HOME: agentRoot, XDG_STATE_HOME: xdgRoot, ...extra },
+  });
+  try {
+    const selectedRoster = path.join(agentRoot, "agent-workbench/roster.json");
+    fs.mkdirSync(path.dirname(selectedRoster), { recursive: true });
+    fs.writeFileSync(selectedRoster, makeSnapshot());
+    const mode = run(["mode", "roster"]);
+    assert.equal(mode.status, 0, mode.stderr);
+    assert.equal(JSON.parse(fs.readFileSync(path.join(path.dirname(selectedRoster), "identity-mode.json"), "utf8")).mode, "roster");
+    assert.equal(fs.existsSync(path.join(xdgRoot, "agent-workbench/identity-mode.json")), false);
+    if (!windows) {
+      const synced = run(["sync"]);
+      assert.equal(synced.status, 0, synced.stderr);
+      assert.deepEqual(fs.readFileSync(path.join(agentRoot, "agent-workbench/roster.json")), syncBytes);
+    }
+
+    const xdgRoster = path.join(xdgRoot, "agent-workbench/roster.json");
+    fs.mkdirSync(path.dirname(xdgRoster), { recursive: true });
+    fs.writeFileSync(xdgRoster, makeSnapshot());
+    const xdgOnly = run(["mode", "roster"], { AGENT_WORKBENCH_STATE_HOME: "", XDG_STATE_HOME: xdgRoot });
+    assert.equal(xdgOnly.status, 0, xdgOnly.stderr);
+    assert.equal(JSON.parse(fs.readFileSync(path.join(path.dirname(xdgRoster), "identity-mode.json"), "utf8")).mode, "roster");
+
+    const directRoot = path.join(home, "already-agent-workbench");
+    fs.mkdirSync(directRoot);
+    fs.writeFileSync(path.join(directRoot, "roster.json"), makeSnapshot());
+    const direct = run(["mode", "roster"], { AGENT_WORKBENCH_STATE_HOME: directRoot, XDG_STATE_HOME: "" });
+    assert.equal(direct.status, 0, direct.stderr);
+    assert.equal(JSON.parse(fs.readFileSync(path.join(directRoot, "identity-mode.json"), "utf8")).mode, "roster");
+    assert.equal(fs.existsSync(path.join(directRoot, "agent-workbench")), false);
+
+    const selectedHome = path.join(home, "selected-home");
+    fs.mkdirSync(selectedHome);
+    const fallback = spawnSync(process.execPath, [CLI, "--home", selectedHome, "mode", "legacy"], {
+      encoding: "utf8", env: { ...process.env, AGENT_WORKBENCH_STATE_HOME: "", XDG_STATE_HOME: "" },
+    });
+    assert.equal(fallback.status, 0, fallback.stderr);
+    assert.equal(JSON.parse(fs.readFileSync(path.join(selectedHome, ".local/state/agent-workbench/identity-mode.json"), "utf8")).mode, "legacy");
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});

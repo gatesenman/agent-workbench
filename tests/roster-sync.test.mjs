@@ -61,6 +61,19 @@ test("a slower lower-generation candidate cannot replace a newer accepted snapsh
   assert.equal(readLocalRoster(home).snapshot.generation, 3);
 }));
 
+test("a present corrupt roster is preserved and absent snapshots cannot rebase accepted generation", () => fixture((home) => {
+  syncRoster(home, { run: () => response(0, snapshot(5)) });
+  fs.rmSync(path.join(home, ".local/state/agent-workbench/roster.json"));
+  assert.deepEqual(rosterStatus(home).roster, { state: "missing" });
+  assert.throws(() => syncRoster(home, { run: () => response(0, snapshot(4)) }), /rollback.*last accepted generation 5/);
+  assert.equal(rosterStatus(home).roster_last_failure?.includes("rollback"), true);
+  const corrupt = Buffer.from("{ corrupt roster");
+  fs.writeFileSync(path.join(home, ".local/state/agent-workbench/roster.json"), corrupt);
+  assert.deepEqual(rosterStatus(home).roster, { state: "invalid" });
+  assert.throws(() => syncRoster(home, { run: () => response(0, snapshot(6)) }), /present but invalid/);
+  assert.deepEqual(fs.readFileSync(path.join(home, ".local/state/agent-workbench/roster.json")), corrupt);
+}));
+
 test("mode defaults to legacy and roster mode requires a valid local snapshot", () => fixture((home) => {
   assert.equal(identityMode(home), "legacy");
   assert.throws(() => setIdentityMode(home, "roster"), /valid local roster/);
