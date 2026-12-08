@@ -4,8 +4,13 @@ import os from "node:os";
 import path from "node:path";
 import { decodeRosterSnapshot, compareRosterSnapshots } from "./roster-snapshot.mjs";
 
+const sharedIdentity = await import("../../orchestrate-harnesses/scripts/roster-identity.mjs").catch(() => undefined);
+const decodeSnapshot = sharedIdentity?.decodeRosterSnapshot ?? decodeRosterSnapshot;
+const compareSnapshots = sharedIdentity?.compareRosterSnapshots ?? compareRosterSnapshots;
+
 const MAX_BYTES = 40 * 1024;
 export function rosterStateDirectory(home = os.homedir(), env = process.env) {
+  if (sharedIdentity) return sharedIdentity.rosterStateDirectory(home, env);
   const base = env.AGENT_WORKBENCH_STATE_HOME || env.XDG_STATE_HOME || path.join(home, ".local", "state");
   const resolved = path.resolve(base);
   return path.basename(resolved) === "agent-workbench" ? resolved : path.join(resolved, "agent-workbench");
@@ -51,7 +56,7 @@ function localFilePresent(file) {
 export function readLocalRoster(home) {
   try {
     const bytes = readBounded(rosterPath(home), MAX_BYTES);
-    return { ...decodeRosterSnapshot(bytes), path: rosterPath(home) };
+    return { ...decodeSnapshot(bytes), path: rosterPath(home) };
   } catch { return undefined; }
 }
 
@@ -73,6 +78,7 @@ export function deriveLocalEnrolments(snapshot, environment) {
 }
 
 export function readIdentityMode(file) {
+  if (sharedIdentity) return sharedIdentity.readIdentityMode(file);
   try {
     const data = JSON.parse(readBounded(file, 4096).toString("utf8"));
     if (!["legacy", "shadow", "roster"].includes(data.mode)) throw new Error("identity mode is invalid");
@@ -84,16 +90,19 @@ export function readIdentityMode(file) {
 }
 
 export function identityMode(home) {
+  if (!sharedIdentity) return "legacy";
   return readIdentityMode(modePath(home)).mode;
 }
 
 export function setIdentityMode(home, mode) {
+  if (!sharedIdentity) throw new Error("orchestrate-harnesses is not installed; install it before using lane identity modes");
   if (!["legacy", "shadow", "roster"].includes(mode)) throw new Error("mode must be legacy, shadow, or roster");
   if (mode === "roster" && !readLocalRoster(home)) throw new Error("roster mode requires a valid local roster; run awb sync first");
   atomic(modePath(home), Buffer.from(JSON.stringify({ mode, updated_at: new Date().toISOString() }) + "\n"));
 }
 
 export function syncRoster(home, { run = spawnSync, now = () => new Date().toISOString(), t3Home, recordFailure = true } = {}) {
+  if (!sharedIdentity) throw new Error("orchestrate-harnesses is not installed; install it before syncing the lane roster");
   const previous = readRecord(home);
   const rosterFile = rosterPath(home);
   let rosterPresent = false;
@@ -134,11 +143,11 @@ export function syncRoster(home, { run = spawnSync, now = () => new Date().toISO
     if (result.status !== 0) throw new Error(`ostrom snapshot returned unexpected exit code ${String(result.status)}`);
     const bytes = Buffer.from(result.stdout ?? []);
     if (bytes.length > MAX_BYTES) throw new Error("snapshot exceeds the 40 KB limit");
-    const candidate = decodeRosterSnapshot(bytes);
+    const candidate = decodeSnapshot(bytes);
     if (Number.isSafeInteger(previous.generation) && candidate.snapshot.generation < previous.generation) {
       throw new Error(`roster generation rollback: ${candidate.snapshot.generation} is older than last accepted generation ${previous.generation}`);
     }
-    const comparison = accepted ? compareRosterSnapshots(accepted, candidate) : "newer";
+    const comparison = accepted ? compareSnapshots(accepted, candidate) : "newer";
     if (comparison !== "identical") {
       backupAndWrite(rosterPath(home), bytes);
     }
@@ -157,6 +166,7 @@ export function syncRoster(home, { run = spawnSync, now = () => new Date().toISO
 }
 
 export function rosterStatus(home, now = Date.now(), { t3Home } = {}) {
+  if (!sharedIdentity) throw new Error("orchestrate-harnesses is not installed; install it before reading lane roster status");
   const record = readRecord(home);
   const roster = readLocalRoster(home);
   const identity = readIdentityMode(modePath(home));

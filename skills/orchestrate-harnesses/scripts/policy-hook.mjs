@@ -8,8 +8,7 @@ import { isDeepStrictEqual } from "node:util";
 import { denialLane, denialModel } from "./denial-metadata.mjs";
 import { shadowSignWbMsg } from "./wb-msg-signing.mjs";
 import { CONFIG_MISSING, delegateTier, resolvePath, selectWorkerProfile, t3HasActiveBackgroundWork, t3Thread, topLevelT3Thread, t3WorkerTier } from "./worker-context.mjs";
-import { decodeRosterSnapshot } from "../../workbench-setup/scripts/roster-snapshot.mjs";
-import { readIdentityMode, rosterStateDirectory } from "../../workbench-setup/scripts/roster-sync.mjs";
+import { decodeRosterSnapshot, readIdentityMode, rosterStateDirectory } from "./roster-identity.mjs";
 
 const [nodeMajor, nodeMinor] = process.versions.node.split(".").map(Number);
 if (nodeMajor < 22 || (nodeMajor === 22 && nodeMinor < 20)) {
@@ -1564,7 +1563,7 @@ function openAuditFile(file) {
 }
 
 function policyStateDirectory() {
-  return rosterStateDirectory(os.homedir());
+  return rosterStateDirectory(process.env.HOME || process.env.USERPROFILE || os.homedir());
 }
 
 function readLocalStateBytes(file, limit) {

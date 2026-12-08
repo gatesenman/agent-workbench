@@ -205,7 +205,7 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       const result = run(JSON.stringify(payload), { env, args: ["--workers", workers, "--host", "claude"] });
       if (environmentId === "env-other") {
         assert.equal(result.stdout, "", "an environment mismatch is an allow outcome");
-        return null;
+        return { permissionDecision: "allow" };
       }
       return JSON.parse(result.stdout).hookSpecificOutput;
     };
@@ -258,13 +258,13 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
             tool_input: input,
           };
           const result = run(JSON.stringify(event), { env, args: ["--workers", workers, "--host", host] });
+          if (environmentId === "env-other") {
+            assert.equal(result.stdout, "", `${state}/${name}: unrelated environment must be explicitly allowed`);
+            continue;
+          }
           const output = JSON.parse(result.stdout);
           const reason = host === "antigravity" ? output.reason : output.hookSpecificOutput.permissionDecisionReason;
           const decision = host === "antigravity" ? output.decision : output.hookSpecificOutput.permissionDecision;
-          if (environmentId === "env-other") {
-            assert.notEqual(decision, "deny", `${state}/${name}: unrelated environment must retain legacy behavior`);
-            continue;
-          }
           assert.equal(decision, "deny", `${state}/${name}/${mode}/${message}`);
           assert.match(reason, /^Chief PM requires a final WB_MSG footer/, `${state}/${name}: ${reason}`);
           if (firstDenial === undefined) firstDenial = reason;
@@ -303,10 +303,13 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
     for (const [name, env] of [
       ["agent", { AGENT_WORKBENCH_STATE_HOME: path.join(directory, "agent-state"), XDG_STATE_HOME: path.join(directory, "xdg-state") }],
       ["xdg", { AGENT_WORKBENCH_STATE_HOME: "", XDG_STATE_HOME: path.join(directory, "xdg-only") }],
+      ["relative-xdg", { AGENT_WORKBENCH_STATE_HOME: "", XDG_STATE_HOME: path.relative(process.cwd(), path.join(directory, "relative-xdg")) }],
+      ["root-already-selected", { AGENT_WORKBENCH_STATE_HOME: path.join(directory, "already", "agent-workbench"), XDG_STATE_HOME: "" }],
       ["home", { AGENT_WORKBENCH_STATE_HOME: "", XDG_STATE_HOME: "", HOME: path.join(directory, "home-fallback") }],
     ]) {
       const selected = env.AGENT_WORKBENCH_STATE_HOME || env.XDG_STATE_HOME;
-      const selectedDir = selected ? path.join(selected, "agent-workbench") : path.join(env.HOME, ".local/state/agent-workbench");
+      const resolved = selected ? path.resolve(selected) : path.join(env.HOME, ".local/state");
+      const selectedDir = path.basename(resolved) === "agent-workbench" ? resolved : path.join(resolved, "agent-workbench");
       fs.mkdirSync(selectedDir, { recursive: true });
       fs.writeFileSync(path.join(selectedDir, "identity-mode.json"), JSON.stringify({ mode: "roster" }));
       if (name === "agent") {
@@ -321,6 +324,34 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       const output = invoke(JSON.stringify(event), { ...t3Env(manager), ...env, NODE_OPTIONS: "--disable-warning=ExperimentalWarning" });
       assert.equal(output.permissionDecision, "deny", `${name} selected roster mode`);
       assert.match(output.permissionDecisionReason, /^Chief PM requires a final WB_MSG footer/);
+    }
+  });
+
+  test("installed hook reads identity modes without Setup installed", () => {
+    const home = path.join(directory, "hook-only-home");
+    const skill = path.join(home, ".agents/skills/orchestrate-harnesses");
+    fs.mkdirSync(path.dirname(skill), { recursive: true });
+    fs.cpSync(path.join(ROOT, "skills/orchestrate-harnesses"), skill, { recursive: true });
+    assert.equal(fs.existsSync(path.join(home, ".agents/skills/workbench-setup")), false);
+    const chief = "hook-only-chief";
+    const manager = "hook-only-manager";
+    configureChief({ environment: "env-1", thread: chief }, [manager]);
+    const stateDirectory = path.join(home, ".local/state/agent-workbench");
+    fs.mkdirSync(stateDirectory, { recursive: true });
+    for (const mode of ["legacy", "shadow", "roster"]) {
+      fs.writeFileSync(path.join(stateDirectory, "identity-mode.json"), JSON.stringify({ mode }));
+      if (mode === "roster") {
+        fs.writeFileSync(path.join(stateDirectory, "roster.json"), JSON.stringify({ schema: "ostrom-roster/v1", generation: 1,
+          as_of: "2026-12-08T00:00:00Z", generated_at: "2026-12-08T00:00:00Z", lanes: [] }));
+      } else fs.rmSync(path.join(stateDirectory, "roster.json"), { force: true });
+      const env = { ...t3Env(manager), HOME: home, AGENT_WORKBENCH_STATE_HOME: path.join(home, ".local/state"),
+        NODE_OPTIONS: "--disable-warning=ExperimentalWarning" };
+      const event = { hook_event_name: "PreToolUse", session_id: manager, tool_name: "mcp__t3_code__t3_thread_send",
+        tool_input: { threadId: chief, environmentId: "env-1", mode: "queue", message: "Routine update." } };
+      const result = run(JSON.stringify(event), { env, hook: path.join(skill, "scripts/policy-hook"), args: ["--workers", workers, "--host", "claude"] });
+      const decision = JSON.parse(result.stdout).hookSpecificOutput;
+      assert.equal(decision.permissionDecision, "deny", `${mode} mode without Setup`);
+      assert.match(decision.permissionDecisionReason, /^Chief PM requires a final WB_MSG footer/);
     }
   });
 

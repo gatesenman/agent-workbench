@@ -10,8 +10,15 @@ import { windows, writeNodeTool } from "./fixtures/executables.mjs";
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const CLI = path.join(ROOT, "bin/awb.mjs");
 const INSTALLED_SCRIPTS = path.join(ROOT, "skills/workbench-setup/scripts");
+const ORCHESTRATION = path.join(ROOT, "skills/orchestrate-harnesses");
+const YAML = path.join(ROOT, "skills/workbench-setup/vendor/yaml");
 const makeSnapshot = (generation = 1) => Buffer.from(JSON.stringify({ schema: "ostrom-roster/v1", generation,
   as_of: "2026-12-08T00:00:00Z", generated_at: "2026-12-08T00:00:00Z", lanes: [] }));
+
+function installRosterDependencies(home) {
+  fs.cpSync(YAML, path.join(home, ".agents/skills/workbench-setup/vendor/yaml"), { recursive: true });
+  fs.cpSync(ORCHESTRATION, path.join(home, ".agents/skills/orchestrate-harnesses"), { recursive: true });
+}
 
 test("public awb sync command passes exact ETag, preserves bytes, and reports failures", { skip: windows }, () => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "awb-sync-cli-"));
@@ -30,6 +37,7 @@ process.exit(code);
   const installed = path.join(home, ".agents/skills/workbench-setup/scripts");
   fs.mkdirSync(path.dirname(installed), { recursive: true });
   fs.cpSync(INSTALLED_SCRIPTS, installed, { recursive: true });
+  installRosterDependencies(home);
   fs.mkdirSync(path.join(baseEnv.T3CODE_HOME, "userdata"), { recursive: true });
   fs.writeFileSync(path.join(baseEnv.T3CODE_HOME, "userdata/environment-id"), "env-local\n");
   const run = (extra = {}) => spawnSync(process.execPath, [CLI, "--home", home, "sync"], { encoding: "utf8", env: { ...baseEnv, ...extra } });
@@ -56,6 +64,7 @@ test("public awb mode command writes selected-home identity state", () => {
   const installed = path.join(home, ".agents/skills/workbench-setup/scripts");
   fs.mkdirSync(path.dirname(installed), { recursive: true });
   fs.cpSync(INSTALLED_SCRIPTS, installed, { recursive: true });
+  installRosterDependencies(home);
   try {
     const roster = path.join(home, ".local/state/agent-workbench/roster.json");
     fs.mkdirSync(path.dirname(roster), { recursive: true });
@@ -74,6 +83,7 @@ test("public sync and mode use one roster directory with environment precedence"
   const installed = path.join(home, ".agents/skills/workbench-setup/scripts");
   fs.mkdirSync(path.dirname(installed), { recursive: true });
   fs.cpSync(INSTALLED_SCRIPTS, installed, { recursive: true });
+  installRosterDependencies(home);
   const agentRoot = path.join(home, "agent-state");
   const xdgRoot = path.join(home, "xdg-state");
   const bin = path.join(home, "bin");

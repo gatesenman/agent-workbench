@@ -11,7 +11,7 @@ import { isDeepStrictEqual } from "node:util";
 import { runOps, opsHelp } from "./ops.mjs";
 import { runOnceCommand, validOneShotJob, validOneShotThermalHosts } from "./run-once.mjs";
 import { showLanes } from "./lanes.mjs";
-import { Conflict, homeEnvironment, inspect, isRelativeTo, isSymlink, LIMIT, NATIVE_SKILLS, notInstalled, npmInvocation, operatorConfigPath, present, readOperatorConfig, runFixedCommand, shellSplit, whichAll, workbenchStateDir } from "./cli.mjs";
+import { Conflict, homeEnvironment, inspect, isRelativeTo, isSymlink, LIMIT, NATIVE_SKILLS, notInstalled, npmInvocation, operatorConfigPath, present, readOperatorConfig, runFixedCommand, shellSplit, whichAll } from "./cli.mjs";
 import { runPrune } from "./prune.mjs";
 import { escalateHelp, runEscalate } from "./escalate.mjs";
 import { runShare, shareHelp } from "./share.mjs";
@@ -153,8 +153,7 @@ function recentDenialSummary(now = Date.now()) {
   const cutoff = now - day;
   const today = new Date(now).toISOString().slice(0, 10);
   const yesterday = new Date(now - day).toISOString().slice(0, 10);
-  const root = process.env.AGENT_WORKBENCH_STATE_HOME || process.env.XDG_STATE_HOME || path.join(os.homedir(), ".local", "state");
-  const directory = path.join(root, "agent-workbench", "denials");
+  const directory = path.join(rosterStateDirectory(os.homedir()), "denials");
   const groups = new Map();
   const lanes = new Map();
   let unlabeled = 0;
@@ -1222,7 +1221,7 @@ export class Setup {
     const extension = windows ? ".cmd" : "";
     this.launcher = at(".local/bin", "agent-workbench" + extension);
     this.awbLauncher = at(".local/bin", "awb" + extension);
-    this.root = workbenchStateDir(this.home);
+    this.root = rosterStateDirectory(this.home);
     this.rosterRoot = rosterStateDirectory(this.home);
     this.statePath = path.join(this.root, "state.json");
     this.script = at(".agents/skills/workbench-setup/scripts/workbench.mjs");

@@ -92,7 +92,7 @@ test("invalid identity mode reports legacy selection and its read error", () => 
   const mode = path.join(state, "identity-mode.json");
   for (const makeUnreadable of [
     () => fs.writeFileSync(mode, "{ invalid json"),
-    () => { fs.rmSync(mode); fs.mkdirSync(mode); },
+    () => { fs.rmSync(mode, { recursive: true, force: true }); fs.mkdirSync(mode); },
   ]) {
     fs.rmSync(mode, { recursive: true, force: true });
     makeUnreadable();
