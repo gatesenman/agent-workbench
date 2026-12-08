@@ -12,11 +12,13 @@ const CLI = path.join(ROOT, "bin/awb.mjs");
 const INSTALLED_SCRIPTS = path.join(ROOT, "skills/workbench-setup/scripts");
 const ORCHESTRATION = path.join(ROOT, "skills/orchestrate-harnesses");
 const YAML = path.join(ROOT, "skills/workbench-setup/vendor/yaml");
+const SMOL_TOML = path.join(ROOT, "skills/workbench-setup/vendor/smol-toml");
 const makeSnapshot = (generation = 1) => Buffer.from(JSON.stringify({ schema: "ostrom-roster/v1", generation,
   as_of: "2026-12-08T00:00:00Z", generated_at: "2026-12-08T00:00:00Z", lanes: [] }));
 
 function installRosterDependencies(home) {
   fs.cpSync(YAML, path.join(home, ".agents/skills/workbench-setup/vendor/yaml"), { recursive: true });
+  fs.cpSync(SMOL_TOML, path.join(home, ".agents/skills/workbench-setup/vendor/smol-toml"), { recursive: true });
   fs.cpSync(ORCHESTRATION, path.join(home, ".agents/skills/orchestrate-harnesses"), { recursive: true });
 }
 
@@ -130,6 +132,11 @@ test("public sync and mode use one roster directory with environment precedence"
     const relativeSync = run(["sync"], { AGENT_WORKBENCH_STATE_HOME: "relative-state", XDG_STATE_HOME: xdgRoot });
     assert.notEqual(relativeSync.status, 0);
     assert.match(relativeSync.stderr, /winning state-home override to be absolute/);
+    const installedSetup = run(["install"], { AGENT_WORKBENCH_STATE_HOME: "", XDG_STATE_HOME: "" });
+    assert.equal(installedSetup.status, 0, installedSetup.stderr);
+    const status = run(["status", "--json"], { AGENT_WORKBENCH_STATE_HOME: "relative-state", XDG_STATE_HOME: xdgRoot });
+    assert.equal(status.status, 0, status.stderr);
+    assert.equal(JSON.parse(status.stdout).roster_root, path.resolve("relative-state/agent-workbench"));
 
     const selectedHome = path.join(home, "selected-home");
     fs.mkdirSync(selectedHome);

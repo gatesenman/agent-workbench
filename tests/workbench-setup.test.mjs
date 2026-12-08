@@ -144,6 +144,13 @@ class Fixture {
     if (override !== undefined) this.write(this.overridePath, JSON.stringify(override));
   }
 
+  status() {
+    if (!exists(path.join(this.home, ".agents/skills/orchestrate-harnesses"))) {
+      fs.cpSync(ORCHESTRATION, path.join(this.home, ".agents/skills/orchestrate-harnesses"), { recursive: true });
+    }
+    return this.run("status");
+  }
+
   get overridePath() {
     return path.join(this.home, ".config/agent-workbench/workers.yml");
   }
@@ -717,7 +724,7 @@ describe("workbench setup", () => {
     const before = f.snapshot();
     assert.match(f.run("install").stdout, /no-op/);
     assert.deepEqual(f.snapshot(), before);
-    const status = JSON.parse(f.run("status").stdout);
+    const status = JSON.parse(f.status().stdout);
     assert.deepEqual(status.personal_package, { present: true, applied_files: ["AGENTS.md"] });
     assert.equal(status.private_bytes, cat("private before\nprivate after", Buffer.from([0x80])).length);
     f.run("uninstall");
@@ -748,7 +755,7 @@ describe("workbench setup", () => {
     });
     assert.equal(initialStatus.status, 0, initialStatus.stderr);
     assert.deepEqual(JSON.parse(initialStatus.stdout).personal, { commit, manifest_sha256: record.manifest_sha256, local_match: true });
-    const status = () => JSON.parse(f.run("status").stdout);
+    const status = () => JSON.parse(f.status().stdout);
 
     fs.unlinkSync(f.personalFile("workers.d/team.yml"));
     assert.equal(status().personal.local_match, false);
@@ -773,7 +780,7 @@ describe("workbench setup", () => {
     const legacy = new Fixture();
     legacy.run("install");
     assert.equal(Object.hasOwn(legacy.stateJson(), "personal"), false);
-    assert.deepEqual(JSON.parse(legacy.run("status").stdout).personal, {
+    assert.deepEqual(JSON.parse(legacy.status().stdout).personal, {
       commit: null, manifest_sha256: null, local_match: null,
     });
 
@@ -784,7 +791,7 @@ describe("workbench setup", () => {
     custom.personalCommit("0123456789abcdef0123456789abcdef01234567");
     custom.run("install");
     assert.equal(custom.stateJson().personal.commit, "0123456789abcdef0123456789abcdef01234567");
-    assert.equal(JSON.parse(custom.run("status").stdout).personal.local_match, true);
+    assert.equal(JSON.parse(custom.status().stdout).personal.local_match, true);
 
     for (const [sourceType, commit] of [["local", "0123456789abcdef0123456789abcdef01234567"], ["github", "not-a-commit"]]) {
       const invalid = new Fixture();
@@ -792,7 +799,7 @@ describe("workbench setup", () => {
       invalid.personalCommit(commit, sourceType);
       invalid.run("install");
       assert.equal(Object.hasOwn(invalid.stateJson(), "personal"), false);
-      assert.deepEqual(JSON.parse(invalid.run("status").stdout).personal, {
+      assert.deepEqual(JSON.parse(invalid.status().stdout).personal, {
         commit: null, manifest_sha256: null, local_match: null,
       });
     }
@@ -836,7 +843,7 @@ describe("workbench setup", () => {
     fs.unlinkSync(f.operatorConfig);
     f.run("install");
     assert.equal(Object.hasOwn(f.stateJson(), "personal"), false);
-    assert.deepEqual(JSON.parse(f.run("status").stdout).personal, {
+    assert.deepEqual(JSON.parse(f.status().stdout).personal, {
       commit: null, manifest_sha256: null, local_match: null,
     });
 
@@ -856,7 +863,7 @@ describe("workbench setup", () => {
     }
     linked.run("install");
     assert.equal(Object.hasOwn(linked.stateJson(), "personal"), false);
-    assert.equal(JSON.parse(linked.run("status").stdout).personal.local_match, null);
+    assert.equal(JSON.parse(linked.status().stdout).personal.local_match, null);
   });
 
   test("removing the selected package clears previously applied provenance", () => {
@@ -1030,7 +1037,7 @@ describe("workbench setup", () => {
       const beforeReinstall = read(f.claude);
       assert.match(f.run("install").stdout, /no-op/);
       assert.deepEqual(read(f.claude), beforeReinstall);
-      f.run("status");
+      f.status();
       f.run("uninstall");
       assert.deepEqual(read(f.claude), original);
     });
@@ -1327,7 +1334,7 @@ describe("workbench setup", () => {
     const { release: installedRelease, ...legacyState } = f.stateJson();
     assert.equal(installedRelease, release);
     const statePath = path.join(f.state, "state.json");
-    const status = () => JSON.parse(f.run("status").stdout);
+    const status = () => JSON.parse(f.status().stdout);
     const fresh = status();
     assert.equal(fresh.installed_version, "1");
     assert.equal(fresh.available_version, "1");
@@ -1430,7 +1437,7 @@ describe("workbench setup", () => {
     state.block_hash = hex(state.block_text);
     f.write(stateFile, JSON.stringify(state));
     f.write(f.shared, cat(prefix, state.block_text, suffix));
-    assert.equal(JSON.parse(f.run("status").stdout).private_bytes, prefix.length + suffix.length);
+    assert.equal(JSON.parse(f.status().stdout).private_bytes, prefix.length + suffix.length);
     f.run("install");
     f.run("uninstall");
     assert.deepEqual(read(f.shared), cat(prefix, suffix));
@@ -1590,7 +1597,7 @@ describe("workbench setup", () => {
     const state = f.json(statePath);
     state.launcher_hash = hex(old);
     fs.writeFileSync(statePath, JSON.stringify(state, null, 2));
-    f.run("status");
+    f.status();
     assert.match(f.run("install").stdout, /^installed/);
     assert.match(read(f.launcher).toString(), /^#!\/bin\/sh\n/);
     assert.notEqual(f.stateJson().launcher_hash, hex(old));
@@ -1617,7 +1624,7 @@ describe("workbench setup", () => {
     assert.equal(workers.defaults.timeout_s, 900);
     assert.equal(workers.defaults.effort, "high");
     f.run("install");
-    assert.deepEqual(JSON.parse(f.run("status").stdout).personal_package, { present: true, applied_files: ["workers.yml"] });
+    assert.deepEqual(JSON.parse(f.status().stdout).personal_package, { present: true, applied_files: ["workers.yml"] });
     fs.unlinkSync(f.overridePath);
     assert.equal(JSON.parse(f.run("workers").stdout).defaults.timeout_s, 800);
     f.write(personal, "defaults: {unknown: true}\n");
@@ -1662,7 +1669,7 @@ describe("workbench setup", () => {
       assert.deepEqual(effective.policy[key], entries);
       assert.deepEqual(f.json(installed).base.policy[key], entries);
     }
-    assert.deepEqual(JSON.parse(f.run("status").stdout).personal_package.applied_files,
+    assert.deepEqual(JSON.parse(f.status().stdout).personal_package.applied_files,
       ["workers.yml", "workers.d/a.yml", "workers.d/z.yml"]);
 
     fs.unlinkSync(first);
@@ -1742,7 +1749,7 @@ describe("workbench setup", () => {
       decide: "ask", reason: "Confirm a Worker schedule change.",
     };
     const setRules = (rules) => f.write(setup.models, base.replace(/^policy:$/m, `policy:\n  rules: ${JSON.stringify(rules)}`));
-    const status = () => JSON.parse(f.run("status").stdout);
+    const status = () => JSON.parse(f.status().stdout);
 
     f.run("install");
     assert.equal(f.json(workers).base.policy.rules, undefined);
@@ -1977,7 +1984,7 @@ process.exitCode = ${exit};
     f.installOrchestration();
     const fragment = f.personalFile("workers.d/example.yml");
     const config = (thread) => JSON.stringify({ policy: { manager_threads: [thread] } });
-    const status = () => JSON.parse(f.run("status").stdout).resolved_workers;
+    const status = () => JSON.parse(f.status().stdout).resolved_workers;
     f.run("install");
     assert.equal(status(), "applied");
     for (const change of [
@@ -2152,7 +2159,7 @@ process.exitCode = ${exit};
     }
     assert.ok(text.endsWith(worker));
     assert.deepEqual(Object.keys(f.stateJson().agents).sort(), generated);
-    assert.ok("haiku" in JSON.parse(f.run("status").stdout).agents);
+    assert.ok("haiku" in JSON.parse(f.status().stdout).agents);
     assert.match(f.run("install").stdout, /no-op/);
   });
 
@@ -2571,7 +2578,7 @@ process.stdout.write(${JSON.stringify(stdout)});
       ...settings.hooks.PostToolUse.map((entry) => ({ ...entry, key: `PostToolUse:${entry.matcher}` })),
       { ...stopEntry, key: "Stop" },
     ]);
-    assert.deepEqual(JSON.parse(f.run("status").stdout).hooks, {
+    assert.deepEqual(JSON.parse(f.status().stdout).hooks, {
       ".*": "applied", UserPromptSubmit: "applied",
       "PostToolUse:Agent|Task": "applied",
       "PostToolUse:^mcp__t3[-_]code(?:_direct)?__t3_thread_send$": "applied", Stop: "applied",
@@ -2579,7 +2586,7 @@ process.stdout.write(${JSON.stringify(stdout)});
     const postEntries = settings.hooks.PostToolUse;
     settings.hooks.PostToolUse = [];
     fs.writeFileSync(settingsPath, JSON.stringify(settings));
-    const missing = JSON.parse(f.run("status").stdout).hooks;
+    const missing = JSON.parse(f.status().stdout).hooks;
     assert.equal(missing["PostToolUse:Agent|Task"], "missing");
     assert.equal(missing["PostToolUse:^mcp__t3[-_]code(?:_direct)?__t3_thread_send$"], "missing");
     f.run("install");
@@ -2612,7 +2619,7 @@ process.stdout.write(${JSON.stringify(stdout)});
     for (const split of [false, true]) {
       f.write(statePath, JSON.stringify({ ...fresh, hooks: older, ...(split ? { post_hooks: [post] } : {}) }));
       f.write(settingsPath, JSON.stringify({ ...settings, hooks: split ? splitSettings : olderSettings }));
-      const status = JSON.parse(f.run("status").stdout).hooks;
+      const status = JSON.parse(f.status().stdout).hooks;
       assert.equal(status[".*"], "applied");
       assert.equal(status.Stop, "applied");
       assert.equal(status["PostToolUse:Agent|Task"], split ? "applied" : undefined);
@@ -2646,7 +2653,7 @@ process.stdout.write(${JSON.stringify(stdout)});
     edited.hooks[0].command = "edited-hook";
     settings.hooks.PreToolUse[0] = edited;
     fs.writeFileSync(settingsPath, JSON.stringify(settings));
-    assert.deepEqual(JSON.parse(f.run("status").stdout).hooks, {
+    assert.deepEqual(JSON.parse(f.status().stdout).hooks, {
       ".*": "missing", UserPromptSubmit: "applied",
       "PostToolUse:Agent|Task": "applied",
       "PostToolUse:^mcp__t3[-_]code(?:_direct)?__t3_thread_send$": "applied", Stop: "applied",
@@ -2744,7 +2751,7 @@ process.stdout.write(${JSON.stringify(stdout)});
     assert.deepEqual(f.stateJson().codex_hooks, [...file.hooks.PreToolUse.slice(1), file.hooks.Stop[0],
       { ...prompt, event: "UserPromptSubmit" }]);
     assert.deepEqual(f.stateJson().hooks.length, 5);
-    assert.deepEqual(JSON.parse(f.run("status").stdout).codex_hooks, codexStatuses("applied"));
+    assert.deepEqual(JSON.parse(f.status().stdout).codex_hooks, codexStatuses("applied"));
     const before = f.snapshot();
     assert.match(f.run("install").stdout, /no-op/);
     assert.deepEqual(f.snapshot(), before);
@@ -2811,7 +2818,7 @@ process.stdout.write(${JSON.stringify(stdout)});
     f.run("install");
 
     assert.deepEqual(f.json(f.codexHooksPath).hooks.PreToolUse, [...existing, appended]);
-    const { codex_trust: trust } = JSON.parse(f.run("status").stdout);
+    const { codex_trust: trust } = JSON.parse(f.status().stdout);
     for (const { matcher } of existing) assert.equal(trust[matcher], "trusted", matcher);
     assert.equal(trust[codexEnvironmentMatcher], "untrusted");
   });
@@ -2840,7 +2847,7 @@ process.stdout.write(${JSON.stringify(stdout)});
     edited.hooks[0].command = "edited-hook";
     file.hooks.PreToolUse[0] = edited;
     fs.writeFileSync(f.codexHooksPath, JSON.stringify(file));
-    assert.equal(JSON.parse(f.run("status").stdout).codex_hooks["Agent|spawn_agent"], "missing");
+    assert.equal(JSON.parse(f.status().stdout).codex_hooks["Agent|spawn_agent"], "missing");
     f.run("install");
     const reapplied = f.json(f.codexHooksPath).hooks.PreToolUse;
     assert.ok(reapplied.some((entry) => isDeepStrictEqual(entry, edited)));
@@ -2939,7 +2946,7 @@ process.stdout.write(${JSON.stringify(stdout)});
     assert.ok(toml.includes(JSON.stringify(`${f.codexHooksPath}:stop:0:0`)));
     assert.ok(toml.includes(JSON.stringify(`${f.codexHooksPath}:user_prompt_submit:0:0`)));
     assert.equal(f.stateJson().codex_trust.length, CODEX_LABELS.length);
-    assert.deepEqual(JSON.parse(f.run("status").stdout).codex_trust, codexStatuses("trusted"));
+    assert.deepEqual(JSON.parse(f.status().stdout).codex_trust, codexStatuses("trusted"));
     const readable = spawnSync(process.execPath, [f.script, "--home", f.home, "status"], { encoding: "utf8" });
     assert.match(readable.stdout, /^\d+ ok$/m);
     assert.ok(!readable.stdout.includes("Codex hook trust:"));
@@ -2991,7 +2998,7 @@ process.stdout.write(${JSON.stringify(stdout)});
     const prompt = /Trust awb's Codex hooks now\? \[y\/N\]/;
     assert.match(stdout, prompt);
     assert.equal(f.stateJson().codex_trust.length, CODEX_LABELS.length);
-    assert.equal(JSON.parse(f.run("status").stdout).codex_trust.Bash, "trusted");
+    assert.equal(JSON.parse(f.status().stdout).codex_trust.Bash, "trusted");
   });
 
   test("install leaves Codex hooks untrusted until trust is run", () => {
@@ -3012,7 +3019,7 @@ process.stdout.write(${JSON.stringify(stdout)});
     assert.match(result.stdout, /Run awb trust \(or \/hooks in Codex once\)/);
     assert.ok(!exists(path.join(f.home, ".codex/config.toml")) || !read(path.join(f.home, ".codex/config.toml")).includes("hooks.state"));
     assert.deepEqual(f.stateJson().codex_trust, []);
-    assert.deepEqual(JSON.parse(f.run("status").stdout).codex_trust, codexStatuses("untrusted"));
+    assert.deepEqual(JSON.parse(f.status().stdout).codex_trust, codexStatuses("untrusted"));
     const readable = spawnSync(process.execPath, [f.script, "--home", f.home, "status"], { encoding: "utf8" });
     const trustLines = readable.stdout.split("\n").filter((line) => line.includes("Codex hook trust:"));
     assert.deepEqual(trustLines, [`action needed  Codex hook trust: ${CODEX_LABELS.length} hooks are untrusted; run awb trust or review with /hooks in Codex`]);
@@ -3025,7 +3032,7 @@ process.stdout.write(${JSON.stringify(stdout)});
     fs.rmdirSync(path.dirname(f.codex));
     f.run("install");
     assert.equal(f.json(path.join(f.home, ".claude/settings.json")).autoCompactWindow, 300000);
-    assert.equal(JSON.parse(f.run("status").stdout).native_settings.claude.autoCompactWindow, "applied");
+    assert.equal(JSON.parse(f.status().stdout).native_settings.claude.autoCompactWindow, "applied");
   });
 
   test("codex trust leaves foreign and edited tables alone", () => {
@@ -3040,7 +3047,7 @@ process.stdout.write(${JSON.stringify(stdout)});
     trustSetup.confirmCodexTrust = () => true;
     const lines = quiet(() => trustSetup.trust());
     assert.ok(lines.some((line) => line.includes("foreign") && line.includes(foreignKey)));
-    assert.equal(JSON.parse(f.run("status").stdout).codex_trust["Agent|spawn_agent"], "modified");
+    assert.equal(JSON.parse(f.status().stdout).codex_trust["Agent|spawn_agent"], "modified");
     assert.equal(f.stateJson().codex_trust.length, CODEX_LABELS.length - 1);
     // Edit one owned table: uninstall keeps it and removes the rest.
     const edited = read(config).toString("utf8").replace(/(pre_tool_use:1:0"\]\ntrusted_hash = ")sha256:[0-9a-f]+/, "$1sha256:edited");
@@ -3096,14 +3103,14 @@ process.stdout.write(${JSON.stringify(stdout)});
     delete settings.modelSettings["claude-opus-5-5"].autoCompactWindow;
     fs.writeFileSync(claude, JSON.stringify(settings));
     fs.writeFileSync(codex, original);
-    let status = JSON.parse(f.run("status").stdout).native_settings;
+    let status = JSON.parse(f.status().stdout).native_settings;
     assert.equal(status.claude["modelSettings.claude-opus-5-5.autoCompactWindow"], "missing");
     f.run("install");
     assert.deepEqual(read(codex), expected);
     settings = f.json(claude);
     settings.modelSettings["claude-opus-5-5"].autoCompactWindow = 420000;
     fs.writeFileSync(claude, JSON.stringify(settings));
-    status = JSON.parse(f.run("status").stdout).native_settings;
+    status = JSON.parse(f.status().stdout).native_settings;
     assert.equal(status.claude["modelSettings.claude-opus-5-5.autoCompactWindow"], "conflict");
     assert.match(f.run("install", [], false).stderr, /edited/);
     f.run("uninstall");
@@ -3398,7 +3405,7 @@ profile: selected
         }
         const beforeStatus = f.snapshot();
         const expected = `${drift} (install will regenerate)`;
-        assert.equal(JSON.parse(f.run("status").stdout).resolved_workers, expected);
+        assert.equal(JSON.parse(f.status().stdout).resolved_workers, expected);
         const textStatus = spawnSync(f.nodeExecutable, [f.script, "--home", f.home, "status"], {
           encoding: "utf8", env: { ...process.env, XDG_CONFIG_HOME: "" },
         });
@@ -3409,7 +3416,7 @@ profile: selected
         const result = f.run(command, args);
         assert.deepEqual(read(file), original);
         assert.equal(f.stateJson().workers_hash, hash);
-        assert.equal(JSON.parse(f.run("status").stdout).resolved_workers, "applied");
+        assert.equal(JSON.parse(f.status().stdout).resolved_workers, "applied");
         const after = f.snapshot();
         const backups = fs.readdirSync(f.state).filter((name) => name.startsWith("workers.json.edited-"));
         assert.equal(backups.length, drift === "edited" ? 1 : 0);
@@ -3464,7 +3471,7 @@ profile: selected
       if (drift === "missing") fs.unlinkSync(file);
       else f.write(file, "edited workers");
       const before = f.snapshot();
-      assert.equal(JSON.parse(f.run("status").stdout).resolved_workers, `${drift} (regeneration needs workers.yml restored)`);
+      assert.equal(JSON.parse(f.status().stdout).resolved_workers, `${drift} (regeneration needs workers.yml restored)`);
       assert.match(f.run("install", [], false).stderr, /regeneration needs workers\.yml restored/);
       assert.deepEqual(f.snapshot(), before);
     });
@@ -3483,6 +3490,7 @@ profile: selected
 
   test("missing resource and duplicate import status", () => {
     const f = new Fixture();
+    f.installOrchestration();
     f.run("install");
     const template = path.join(f.skill, "assets/AGENTS.md");
     fs.unlinkSync(template);

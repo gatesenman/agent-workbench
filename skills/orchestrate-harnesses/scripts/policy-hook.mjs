@@ -1563,7 +1563,7 @@ function openAuditFile(file) {
 }
 
 function policyStateDirectory() {
-  return rosterStateDirectory(process.env.HOME || process.env.USERPROFILE || os.homedir());
+  return rosterStateDirectory(os.homedir());
 }
 
 function readLocalStateBytes(file, limit) {

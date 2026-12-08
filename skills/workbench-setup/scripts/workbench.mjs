@@ -2247,7 +2247,7 @@ export class Setup {
     }
   }
 
-  async loadRoster() {
+  async loadRoster({ requireAbsoluteOverride = false } = {}) {
     if (this.rosterModule) return this.rosterModule;
     const skillRoot = path.join(this.home, ".agents", "skills");
     const orchestration = path.join(skillRoot, RULES_SKILL);
@@ -2257,7 +2257,7 @@ export class Setup {
     const override = process.env.AGENT_WORKBENCH_STATE_HOME || process.env.XDG_STATE_HOME;
     const env = override ? process.env : {};
     try {
-      this.rosterRoot = identity.rosterStateDirectory(this.home, env, { requireAbsoluteOverride: true });
+      this.rosterRoot = path.resolve(identity.rosterStateDirectory(this.home, env, { requireAbsoluteOverride }));
     } catch (error) {
       throw new Conflict(error.message);
     }
@@ -2612,9 +2612,9 @@ export class Setup {
   }
 
   async status({ json = false, verbose = false, internalSetup = false } = {}) {
-    const roster = await this.loadRoster();
     const [state, , private_] = this.preflight({ status: true, config: false });
     if (!state) throw new Conflict(notInstalled(this.home));
+    const roster = internalSetup ? null : await this.loadRoster();
     const template = read(this.template);
     const errors = [];
     const currentWorkers = present(this.workersPath) ? read(this.workersPath) : null;
@@ -2652,7 +2652,7 @@ export class Setup {
     const { commit: rulesCommit, drift: rulesDrift } = this.policyRulesStatus(state, currentWorkers);
     const report = {
       installed_version: state.version, available_version: VERSION,
-      ...roster.rosterStatus(this.home),
+      ...(roster ? roster.rosterStatus(this.home) : {}),
       installed_release: state.release ?? null, available_release: RELEASE,
       installed_template_hash: state.template_hash,
       available_template_hash: digest(template),
@@ -2669,6 +2669,7 @@ export class Setup {
       launcher: this.launcher,
       agents: Object.fromEntries(Object.keys(state.agents).sort().map((name) => [name, this.agentPath(name)])),
     };
+    if (roster) report.roster_root = this.rosterRoot;
     if (state.personal) {
       try {
         report.personal.local_match = Boolean(this.personal && present(this.personal) && isDeepStrictEqual(personalManifestFor(this.personal, this.home), {
@@ -2706,10 +2707,12 @@ export class Setup {
       const templateCurrent = state.template_hash === digest(template) && state.version === VERSION;
       add(setupCurrent ? "ok" : "action needed", "Setup", setupCurrent ? `v${RELEASE} is current` : "setup files need refreshing",
         setupCurrent ? "" : "run awb install");
-      const identity = report.roster;
-      add(identity.state === "valid" ? "ok" : "action needed", "Lane roster",
-        `${report.identity_mode} (${report.identity_mode_state}); ${identity.state}${identity.generation ? `, generation ${identity.generation}` : ""}${report.roster_last_failure ? `; last sync failed: ${report.roster_last_failure}` : ""}${report.roster_stale ? "; last successful sync is missing or older than 24 hours" : ""}${report.roster_enrolment_warning ? `; warning: ${report.roster_enrolment_warning}` : ""}`,
-        identity.state === "valid" ? "run awb sync to refresh" : "run awb sync");
+      if (roster) {
+        const identity = report.roster;
+        add(identity.state === "valid" ? "ok" : "action needed", "Lane roster",
+          `${report.identity_mode} (${report.identity_mode_state}); ${identity.state}${identity.generation ? `, generation ${identity.generation}` : ""}${report.roster_last_failure ? `; last sync failed: ${report.roster_last_failure}` : ""}${report.roster_stale ? "; last successful sync is missing or older than 24 hours" : ""}${report.roster_enrolment_warning ? `; warning: ${report.roster_enrolment_warning}` : ""}`,
+          identity.state === "valid" ? "run awb sync to refresh" : "run awb sync");
+      }
       if (windows) add(report.codex_instructions === "applied" ? "ok" : "action needed", "Codex instructions",
         report.codex_instructions, report.codex_instructions === "applied" ? "" : "run awb install");
       if (workersStatus === "applied") add("ok", "Resolved Worker configuration", "applied");
@@ -2780,21 +2783,23 @@ export class Setup {
         if (!verbose && row.state === "ok") continue;
         console.log(`${row.state}  ${row.name}: ${row.detail}${row.action ? `; ${row.action}` : ""}`);
       }
-      const recent = recentDenialSummary(Date.now(), this.rosterRoot);
-      if (recent.total || recent.incomplete) {
-        console.log(`Recent policy denials (past 24h): ${recent.total}${recent.incomplete ? " (incomplete)" : ""}`);
-      } else if (recent.exists) {
-        console.log("Recent policy denials (past 24h): none");
-      }
-      if (verbose && recent.total) {
-        for (const [rule, group] of [...recent.groups].sort(([left], [right]) => left.localeCompare(right))) {
-          console.log(`  ${rule}: ${group.count} (${group.count === 1 ? "denial" : "denials"}; harnesses: ${[...group.harnesses].sort().join(", ")})`);
+      if (roster) {
+        const recent = recentDenialSummary(Date.now(), this.rosterRoot);
+        if (recent.total || recent.incomplete) {
+          console.log(`Recent policy denials (past 24h): ${recent.total}${recent.incomplete ? " (incomplete)" : ""}`);
+        } else if (recent.exists) {
+          console.log("Recent policy denials (past 24h): none");
         }
-        for (const [lane, count] of [...recent.lanes].sort(([left], [right]) => left.localeCompare(right))) {
-          console.log(`  lane ${lane}: ${count} ${count === 1 ? "denial" : "denials"}`);
-        }
-        if (recent.unlabeled) {
-          console.log(`  unlabeled lane: ${recent.unlabeled} ${recent.unlabeled === 1 ? "denial" : "denials"}`);
+        if (verbose && recent.total) {
+          for (const [rule, group] of [...recent.groups].sort(([left], [right]) => left.localeCompare(right))) {
+            console.log(`  ${rule}: ${group.count} (${group.count === 1 ? "denial" : "denials"}; harnesses: ${[...group.harnesses].sort().join(", ")})`);
+          }
+          for (const [lane, count] of [...recent.lanes].sort(([left], [right]) => left.localeCompare(right))) {
+            console.log(`  lane ${lane}: ${count} ${count === 1 ? "denial" : "denials"}`);
+          }
+          if (recent.unlabeled) {
+            console.log(`  unlabeled lane: ${recent.unlabeled} ${recent.unlabeled === 1 ? "denial" : "denials"}`);
+          }
         }
       }
     }
@@ -3252,7 +3257,7 @@ export async function main(argv = process.argv.slice(2)) {
     if (args.command === "version") { console.log(RELEASE); return 0; }
     if (args.command === "sync") {
       const setup = new Setup(args.home);
-      await setup.loadRoster();
+      await setup.loadRoster({ requireAbsoluteOverride: true });
       setup.prepareRosterRoot();
       const result = setup.withLock(() => setup.syncRoster(), path.join(setup.rosterRoot, "lock.d"));
       console.log(`roster ${result.unchanged ? "unchanged" : "accepted"} at generation ${result.generation}`);
@@ -3264,7 +3269,7 @@ export async function main(argv = process.argv.slice(2)) {
         throw new Conflict("usage: awb mode <legacy|shadow|roster>");
       }
       const setup = new Setup(args.home);
-      const roster = await setup.loadRoster();
+      const roster = await setup.loadRoster({ requireAbsoluteOverride: true });
       setup.prepareRosterRoot();
       setup.withLock(() => {
         inspect(path.join(setup.rosterRoot, "identity-mode.json"), setup.rosterRoot);
@@ -3317,6 +3322,7 @@ export async function main(argv = process.argv.slice(2)) {
     else if (args.command === "install") {
       const rulesReference = args.workspace === undefined ? await setup.readRulesReference() : null;
       setup.install({ skipWorkspace: args.workspace, fromSetup: args.fromSetup, rulesReference });
+      if (args.fromSetup) await setup.status({ internalSetup: true });
     }
     else setup[args.command]();
     if (args.workspace !== undefined) antigravityWorkspace(args.workspace, setup);

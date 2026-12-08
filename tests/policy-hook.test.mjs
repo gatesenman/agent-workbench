@@ -259,7 +259,8 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
           };
           const result = run(JSON.stringify(event), { env, args: ["--workers", workers, "--host", host] });
           if (environmentId === "env-other") {
-            assert.equal(result.stdout, "", `${state}/${name}: unrelated environment must be explicitly allowed`);
+            if (host === "antigravity") assert.deepEqual(JSON.parse(result.stdout), { decision: "allow" }, `${state}/${name}: unrelated environment must be explicitly allowed`);
+            else assert.equal(result.stdout, "", `${state}/${name}: unrelated environment must be explicitly allowed`);
             continue;
           }
           const output = JSON.parse(result.stdout);
@@ -336,15 +337,30 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
     const chief = "hook-only-chief";
     const manager = "hook-only-manager";
     configureChief({ environment: "env-1", thread: chief }, [manager]);
+    const managerEnv = t3Env(manager);
+    mapT3Sessions(managerEnv.T3CODE_HOME, manager, { relationshipToParent: null }, [], "claudeAgent");
     const stateDirectory = path.join(home, ".local/state/agent-workbench");
     fs.mkdirSync(stateDirectory, { recursive: true });
     for (const mode of ["legacy", "shadow", "roster"]) {
       fs.writeFileSync(path.join(stateDirectory, "identity-mode.json"), JSON.stringify({ mode }));
       if (mode === "roster") {
         fs.writeFileSync(path.join(stateDirectory, "roster.json"), JSON.stringify({ schema: "ostrom-roster/v1", generation: 1,
-          as_of: "2026-12-08T00:00:00Z", generated_at: "2026-12-08T00:00:00Z", lanes: [] }));
+          as_of: "2026-12-08T00:00:00Z", generated_at: "2026-12-08T00:00:00Z", lanes: [
+            { id: "chief", name: "Chief", state: "active", role: "chief_pm", host: "logical-host", env: "env-1",
+              thread: chief, harness: "claude", previous_threads: [], paths: [], repos: [] },
+            { id: "manager", name: "Manager", state: "active", role: "lane", host: "logical-host", env: "env-1",
+              thread: manager, harness: "claude", previous_threads: [], paths: [], repos: [] },
+          ] }));
+      } else if (mode === "shadow") {
+        fs.writeFileSync(path.join(stateDirectory, "roster.json"), JSON.stringify({ schema: "ostrom-roster/v1", generation: 1,
+          as_of: "2026-12-08T00:00:00Z", generated_at: "2026-12-08T00:00:00Z", lanes: [
+            { id: "chief", name: "Chief", state: "active", role: "chief_pm", host: "logical-host", env: "env-1",
+              thread: chief, harness: "claude", previous_threads: [], paths: [], repos: [] },
+            { id: "manager", name: "Manager", state: "active", role: "lane", host: "logical-host", env: "env-1",
+              thread: manager, harness: "claude", previous_threads: [], paths: [], repos: [] },
+          ] }));
       } else fs.rmSync(path.join(stateDirectory, "roster.json"), { force: true });
-      const env = { ...t3Env(manager), HOME: home, AGENT_WORKBENCH_STATE_HOME: path.join(home, ".local/state"),
+      const env = { ...managerEnv, HOME: home, AGENT_WORKBENCH_STATE_HOME: path.join(home, ".local/state"),
         NODE_OPTIONS: "--disable-warning=ExperimentalWarning" };
       const event = { hook_event_name: "PreToolUse", session_id: manager, tool_name: "mcp__t3_code__t3_thread_send",
         tool_input: { threadId: chief, environmentId: "env-1", mode: "queue", message: "Routine update." } };
@@ -352,6 +368,10 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       const decision = JSON.parse(result.stdout).hookSpecificOutput;
       assert.equal(decision.permissionDecision, "deny", `${mode} mode without Setup`);
       assert.match(decision.permissionDecisionReason, /^Chief PM requires a final WB_MSG footer/);
+      if (mode === "shadow") {
+        const shadow = fs.readFileSync(path.join(stateDirectory, "roster-shadow.jsonl"), "utf8");
+        assert.match(shadow, /"unavailable":true|"agreement":false|"agreement":true/);
+      }
     }
   });
 
