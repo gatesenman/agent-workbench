@@ -72,6 +72,7 @@ jobs:
         with:
           artifact-ids: ${{ needs.pack.outputs.artifact-id }}
           path: release-package/
+          merge-multiple: true
       - name: Verify the tarball digest and run the six gates
         env:
           AWB_ARTIFACT_ID: ${{ needs.pack.outputs.artifact-id }}
