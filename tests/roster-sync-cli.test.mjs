@@ -126,6 +126,10 @@ test("public sync and mode use one roster directory with environment precedence"
     assert.equal(status.status, 0, status.stderr);
     assert.equal(JSON.parse(status.stdout).roster_root, path.resolve("relative-state/agent-workbench"));
 
+    const humanStatus = run(["status", "--verbose"], { AGENT_WORKBENCH_STATE_HOME: agentRoot, XDG_STATE_HOME: xdgRoot });
+    assert.equal(humanStatus.status, 0, humanStatus.stderr);
+    assert.ok(humanStatus.stdout.includes(`ok  Roster root: ${path.join(agentRoot, "agent-workbench")}`));
+
     const selectedHome = path.join(home, "selected-home");
     fs.mkdirSync(selectedHome);
     installRosterDependencies(selectedHome);

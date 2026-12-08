@@ -1392,7 +1392,6 @@ describe("workbench setup", () => {
     const human = runStatus();
     assert.equal(human.status, 0, human.stderr);
     assert.match(human.stdout, new RegExp(`AWB update available: v${newerRelease.replaceAll(".", "\\.")}; run awb update`));
-    assert.ok(human.stdout.includes(`ok  Roster root: ${path.join(f.home, ".local/state/agent-workbench")}\n`));
     assert.deepEqual(f.json(marker), ["view", "@onsager/awb", "version", "--json", "--offline"]);
     fs.unlinkSync(marker);
 
