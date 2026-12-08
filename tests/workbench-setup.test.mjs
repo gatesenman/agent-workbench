@@ -598,7 +598,8 @@ describe("workbench setup", () => {
     const invalid = spawnSync(process.execPath, [f.script, "unknown"], { encoding: "utf8" });
     assert.equal(invalid.status, 2);
     assert.match(invalid.stderr, /^usage: awb [^\n]+\nawb: error: /);
-    assert.match(f.run("status", [], false).stderr, /orchestrate-harnesses is not installed/);
+    assert.equal(f.run("status", [], false).stderr,
+      `awb: not installed in ${f.home}; run awb setup (or npx @onsager/awb setup) with the selected home\n`);
     assert.match(spawnSync(process.execPath, [f.script, "status", "--help"], { encoding: "utf8" }).stdout, /--json/);
     f.run("install");
     assert.equal(f.private().length, 0);
@@ -739,6 +740,7 @@ describe("workbench setup", () => {
     f.write(f.personalFile("workers.d/team.yml"), "team\n");
     f.personalCommit(commit);
     f.run("install");
+    f.installOrchestration();
     const record = f.stateJson().personal;
     const files = {
       "AGENTS.md": hex(Buffer.from("rules\n")),
@@ -2008,6 +2010,7 @@ process.exitCode = ${exit};
   test("human status totals past-day denials and shows breakdown only when verbose", () => {
     const f = new Fixture();
     f.run("install");
+    f.installOrchestration();
     const now = Date.now();
     const stateRoot = path.join(f.temporary, "state-root");
     const directory = path.join(stateRoot, "agent-workbench", "denials");
@@ -2045,6 +2048,7 @@ process.exitCode = ${exit};
   test("status distinguishes missing, malformed, and unreadable denial logs", () => {
     const f = new Fixture();
     f.run("install");
+    f.installOrchestration();
     const stateRoot = path.join(f.temporary, "state-root");
     const env = { ...process.env, XDG_CONFIG_HOME: "", AGENT_WORKBENCH_STATE_HOME: stateRoot };
     const status = () => spawnSync(f.nodeExecutable, [f.script, "--home", f.home, "status"], { encoding: "utf8", env });
@@ -2074,6 +2078,7 @@ process.exitCode = ${exit};
   test("status tail-reads oversized daily logs and skips symlinked logs", (t) => {
     const f = new Fixture();
     f.run("install");
+    f.installOrchestration();
     const stateRoot = path.join(f.temporary, "state-root");
     const directory = path.join(stateRoot, "agent-workbench", "denials");
     const today = new Date().toISOString().slice(0, 10);

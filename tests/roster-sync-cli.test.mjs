@@ -9,21 +9,18 @@ import { windows, writeNodeTool } from "./fixtures/executables.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const CLI = path.join(ROOT, "bin/awb.mjs");
-const INSTALLED_SCRIPTS = path.join(ROOT, "skills/workbench-setup/scripts");
+const WORKBENCH_SETUP = path.join(ROOT, "skills/workbench-setup");
 const ORCHESTRATION = path.join(ROOT, "skills/orchestrate-harnesses");
-const YAML = path.join(ROOT, "skills/workbench-setup/vendor/yaml");
-const SMOL_TOML = path.join(ROOT, "skills/workbench-setup/vendor/smol-toml");
 const makeSnapshot = (generation = 1) => Buffer.from(JSON.stringify({ schema: "ostrom-roster/v1", generation,
   as_of: "2026-12-08T00:00:00Z", generated_at: "2026-12-08T00:00:00Z", lanes: [] }));
 
 function installRosterDependencies(home) {
-  fs.cpSync(YAML, path.join(home, ".agents/skills/workbench-setup/vendor/yaml"), { recursive: true });
-  fs.cpSync(SMOL_TOML, path.join(home, ".agents/skills/workbench-setup/vendor/smol-toml"), { recursive: true });
+  fs.cpSync(WORKBENCH_SETUP, path.join(home, ".agents/skills/workbench-setup"), { recursive: true });
   fs.cpSync(ORCHESTRATION, path.join(home, ".agents/skills/orchestrate-harnesses"), { recursive: true });
 }
 
 test("public awb sync command passes exact ETag, preserves bytes, and reports failures", { skip: windows }, () => {
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), "awb-sync-cli-"));
+  const home = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), "awb-sync-cli-"));
   const bin = path.join(home, "bin");
   fs.mkdirSync(bin);
   const log = path.join(home, "ostrom-args.json");
@@ -36,9 +33,6 @@ process.exit(code);
 `);
   const baseEnv = { ...process.env, PATH: [bin, path.dirname(process.execPath)].join(path.delimiter), AWB_TEST_ARGS: log,
     T3CODE_HOME: path.join(home, ".t3") };
-  const installed = path.join(home, ".agents/skills/workbench-setup/scripts");
-  fs.mkdirSync(path.dirname(installed), { recursive: true });
-  fs.cpSync(INSTALLED_SCRIPTS, installed, { recursive: true });
   installRosterDependencies(home);
   fs.mkdirSync(path.join(baseEnv.T3CODE_HOME, "userdata"), { recursive: true });
   fs.writeFileSync(path.join(baseEnv.T3CODE_HOME, "userdata/environment-id"), "env-local\n");
@@ -62,10 +56,7 @@ process.exit(code);
 });
 
 test("public awb mode command writes selected-home identity state", () => {
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), "awb-mode-cli-"));
-  const installed = path.join(home, ".agents/skills/workbench-setup/scripts");
-  fs.mkdirSync(path.dirname(installed), { recursive: true });
-  fs.cpSync(INSTALLED_SCRIPTS, installed, { recursive: true });
+  const home = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), "awb-mode-cli-"));
   installRosterDependencies(home);
   try {
     const roster = path.join(home, ".local/state/agent-workbench/roster.json");
@@ -81,10 +72,7 @@ test("public awb mode command writes selected-home identity state", () => {
 });
 
 test("public sync and mode use one roster directory with environment precedence", () => {
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), "awb-state-root-cli-"));
-  const installed = path.join(home, ".agents/skills/workbench-setup/scripts");
-  fs.mkdirSync(path.dirname(installed), { recursive: true });
-  fs.cpSync(INSTALLED_SCRIPTS, installed, { recursive: true });
+  const home = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), "awb-state-root-cli-"));
   installRosterDependencies(home);
   const agentRoot = path.join(home, "agent-state");
   const xdgRoot = path.join(home, "xdg-state");
@@ -140,9 +128,6 @@ test("public sync and mode use one roster directory with environment precedence"
 
     const selectedHome = path.join(home, "selected-home");
     fs.mkdirSync(selectedHome);
-    const selectedScripts = path.join(selectedHome, ".agents/skills/workbench-setup/scripts");
-    fs.mkdirSync(path.dirname(selectedScripts), { recursive: true });
-    fs.cpSync(INSTALLED_SCRIPTS, selectedScripts, { recursive: true });
     installRosterDependencies(selectedHome);
     const fallback = spawnSync(process.execPath, [CLI, "--home", selectedHome, "mode", "legacy"], {
       encoding: "utf8", env: { ...process.env, HOME: selectedHome, AGENT_WORKBENCH_STATE_HOME: "", XDG_STATE_HOME: "" },

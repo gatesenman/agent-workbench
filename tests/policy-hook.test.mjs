@@ -306,7 +306,8 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       ["xdg", { AGENT_WORKBENCH_STATE_HOME: "", XDG_STATE_HOME: path.join(directory, "xdg-only") }],
       ["relative-xdg", { AGENT_WORKBENCH_STATE_HOME: "", XDG_STATE_HOME: path.relative(process.cwd(), path.join(directory, "relative-xdg")) }],
       ["root-already-selected", { AGENT_WORKBENCH_STATE_HOME: path.join(directory, "already", "agent-workbench"), XDG_STATE_HOME: "" }],
-      ["home", { AGENT_WORKBENCH_STATE_HOME: "", XDG_STATE_HOME: "", HOME: path.join(directory, "home-fallback") }],
+      ["home", { AGENT_WORKBENCH_STATE_HOME: "", XDG_STATE_HOME: "", HOME: path.join(directory, "home-fallback"),
+        USERPROFILE: path.join(directory, "home-fallback") }],
     ]) {
       const selected = env.AGENT_WORKBENCH_STATE_HOME || env.XDG_STATE_HOME;
       const resolved = selected || path.join(env.HOME, ".local/state");
