@@ -737,7 +737,7 @@ describe("workbench setup", () => {
   test("personal provenance records the selected canonical skill tree and detects offline drift", () => {
     const f = new Fixture();
     const commit = "0123456789abcdef0123456789abcdef01234567";
-    const teamFragment = "{}\n";
+    const teamFragment = "policy: {}\n";
     f.write(f.personalFile(), "rules\n");
     f.write(f.personalFile("workers.d/team.yml"), teamFragment);
     f.personalCommit(commit);
