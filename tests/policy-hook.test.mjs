@@ -2265,6 +2265,56 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
     assert.equal(call("wake-cap", "Read").permissionDecision, "deny");
   });
 
+  test("automation shell checks ignore quoted arguments and heredoc bodies", () => {
+    const env = { ...process.env, T3CODE_HOME: directory, T3CODE_THREAD_ID: "" };
+    const claude = (session_id, command) => invoke(JSON.stringify({
+      hook_event_name: "PreToolUse", session_id, tool_name: "Bash", tool_input: { command },
+    }), env);
+    const codex = (command) => {
+      const result = run(JSON.stringify({
+        hook_event_name: "PreToolUse", session_id: "auto-codex", tool_name: "exec_command",
+        tool_input: { cmd: command },
+      }), { env, args: ["--host", "codex", "--workers", workers] });
+      return result.stdout ? JSON.parse(result.stdout).hookSpecificOutput : null;
+    };
+    invoke(JSON.stringify({ hook_event_name: "UserPromptSubmit", session_id: "auto-worker",
+      prompt: "Manager work approval: https://example.test/approval\nRole: Worker\nCheck status." }), env);
+
+    for (const command of [
+      'grep -n "foo|nohup|bar" file',
+      String.raw`gh api repos/o/r | grep -n "setsid\\|crontab\\|systemd-run"`,
+      "rg 'goal_stale|at_risk'",
+      'echo "foo; nohup bar"',
+      "crontab -l",
+      "systemctl status example",
+      "cat <<'EOF'\n      - run: sudo systemd-run --user true\nEOF",
+      "cat <<'EOF'\nat abcdef1: note about the change\nEOF",
+      "cat <<'BRIEF'\nInspect Walker's changes\nBRIEF",
+    ]) {
+      assert.equal(claude("auto-worker", command), null, command);
+      assert.equal(codex(command), null, `codex ${command}`);
+    }
+
+    for (const command of [
+      "nohup gh auth login &",
+      "crontab -e",
+      "systemd-run --user --wait true",
+      "env FLAG=1 /usr/bin/systemd-run --user --wait true",
+      "bash -lc 'systemd-run --user --wait true'",
+      "at now",
+      "echo hi | at now",
+      "daemonize /usr/bin/true",
+      "setsid sleep 1",
+      "sudo systemctl enable foo.timer",
+      "systemctl start foo",
+    ]) {
+      assert.match(claude("auto-worker", command).permissionDecisionReason,
+        /Workers cannot create automation/, command);
+      assert.match(codex(command).permissionDecisionReason,
+        /do not expose reliable standalone Manager\/Worker role metadata/, command);
+    }
+  });
+
   test("Claude checks GitHub PR state only for supported watches and fails open on unavailable status", { skip: windows }, () => {
     const gh = mockPrStatus();
     const open = { state: "OPEN", isDraft: false, mergeable: "MERGEABLE" };

@@ -1319,19 +1319,79 @@ function isCleanReadOnlyCodexExec(call, workers, event) {
     call.sandbox === "read-only" && call.brief?.trim() && !codexExecDispatch(call, workers, event)[0]);
 }
 
+const AUTOMATION_SHELL_NAMES = new Set(["crontab", "systemd-run", "at", "nohup", "daemonize", "setsid"]);
+const SYSTEMCTL_MUTATIONS = new Set(["enable", "start", "restart", "daemon-reload"]);
+
+// Drop literal heredoc bodies so prose or YAML payloads are not treated as shell statements.
+function withoutHeredocBodies(command) {
+  if (!command.includes("<<")) return command;
+  const lines = command.split("\n");
+  const kept = [];
+  let delimiter = null;
+  for (const line of lines) {
+    if (delimiter !== null) {
+      if (line === delimiter) delimiter = null;
+      continue;
+    }
+    kept.push(line);
+    const next = heredocDelimiter(line);
+    if (next === null) continue;
+    if (next === undefined) return command; // Unclosed quote or malformed redirect: fail closed.
+    delimiter = next;
+  }
+  return delimiter === null ? kept.join("\n") : command;
+}
+
+function heredocDelimiter(line) {
+  let quote = "";
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (quote) {
+      if (ch === "\\" && quote === '"' && i + 1 < line.length) { i++; continue; }
+      if (ch === quote) quote = "";
+      continue;
+    }
+    if (ch === "#" && (i === 0 || /\s/.test(line[i - 1]))) break;
+    if (ch === "'" || ch === '"') { quote = ch; continue; }
+    if (ch === "\\" && i + 1 < line.length) { i++; continue; }
+    if (ch !== "<" || line[i + 1] !== "<") continue;
+    i += 2;
+    if (line[i] === "-") i++;
+    while (i < line.length && /[ \t]/.test(line[i])) i++;
+    if (i >= line.length) return undefined;
+    if (line[i] === "'" || line[i] === '"') {
+      const q = line[i++];
+      let delim = "";
+      while (i < line.length && line[i] !== q) delim += line[i++];
+      return i < line.length ? delim : undefined;
+    }
+    if (line[i] === "\\") i++;
+    const match = /^[^\s<>;&|]+/.exec(line.slice(i));
+    return match ? match[0] : undefined;
+  }
+  return null;
+}
+
+function statementIsAutomation(words) {
+  const statement = afterCdPrefix(words);
+  let argv = commandWords(statement);
+  if (executableName(argv[0]) === "sudo" && argv.length > 1) argv = argv.slice(1);
+  const [program, ...args] = argv;
+  const name = executableName(program);
+  if (name === "systemctl") return SYSTEMCTL_MUTATIONS.has(args[0]);
+  if (name === "crontab") return args[0] !== "-l" && args[0] !== "-r";
+  if (AUTOMATION_SHELL_NAMES.has(name)) return true;
+  const body = literalShellBody(statement);
+  return Boolean(body && isAutomationShellCommand(body));
+}
+
 function isAutomationShellCommand(command) {
-  if (/(?:^|[;&|\n]+)\s*(?:sudo\s+)?(?:crontab\b(?!\s+-[lr]\b)|systemctl\s+(?:enable|start|restart|daemon-reload)\b|(?:\S*\/)?systemd-run\b|at\b(?!q\b|rm\b)|nohup\b|daemonize\b|setsid\b)/i.test(command)) return true;
-  if (!command.includes("systemd-run")) return false;
   try {
-    return shellCommands(command).some((words) => {
-      const statement = afterCdPrefix(words);
-      const [program] = commandWords(statement);
-      if (path.basename(program ?? "") === "systemd-run") return true;
-      const body = literalShellBody(statement);
-      return Boolean(body && isAutomationShellCommand(body));
-    });
+    return shellCommands(withoutHeredocBodies(command)).some(statementIsAutomation);
   } catch {
-    return true;
+    // Unfinished quotes should not become automation denials; keep the prior raw-regex
+    // fail-closed path only when the lexer cannot tokenize the command.
+    return /(?:^|[;&|\n]+)\s*(?:sudo\s+)?(?:crontab\b(?!\s+-[lr]\b)|systemctl\s+(?:enable|start|restart|daemon-reload)\b|(?:\S*\/)?systemd-run\b|at\b(?!q\b|rm\b)|nohup\b|daemonize\b|setsid\b)/i.test(command);
   }
 }
 
