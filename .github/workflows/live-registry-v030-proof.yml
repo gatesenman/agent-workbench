@@ -21,8 +21,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          registry_result="$(curl --fail --silent --show-error https://registry.npmjs.org/@onsager%2Fawb)"
-          latest="$(node -e 'const p=JSON.parse(process.argv[1]); process.stdout.write(p["dist-tags"].latest ?? "")' "$registry_result")"
+          latest="$(npm view @onsager/awb dist-tags.latest)"
           echo "npm registry dist-tags.latest: $latest"
           test "$latest" = "0.3.0"
           main_sha="$(curl --fail --silent --show-error https://api.github.com/repos/onsager-ai/agent-workbench/commits/main | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>process.stdout.write(JSON.parse(s).sha))')"
@@ -30,8 +29,8 @@ jobs:
           echo "latest=$latest" >> "$GITHUB_OUTPUT"
           echo "main_sha=$main_sha" >> "$GITHUB_OUTPUT"
           {
-            echo "- npm registry `dist-tags.latest`: **$latest**"
-            echo "- Observed GitHub `main` SHA: `$main_sha`"
+            printf '%s\n' "- npm registry dist-tags.latest: **$latest**"
+            printf '%s\n' "- Observed GitHub main SHA: $main_sha"
           } >> "$GITHUB_STEP_SUMMARY"
       - name: Run fresh live npx install and setup
         env:
