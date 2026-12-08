@@ -1360,8 +1360,15 @@ describe("workbench setup", () => {
     assert.equal(fs.existsSync(path.join(f.home, ".agents/skills/orchestrate-harnesses")), false);
     assert.equal(f.run("install").status, 0);
     assert.equal(fs.existsSync(path.join(f.home, ".agents/skills/orchestrate-harnesses")), false);
-    for (const command of ["sync", "mode", "status"]) {
-      const result = f.run(command, command === "mode" ? ["legacy"] : [], false);
+    const text = spawnSync(process.execPath, [f.script, "--home", f.home, "status"], { encoding: "utf8", env: process.env });
+    assert.equal(text.status, 0, text.stderr);
+    assert.match(text.stdout, /optional  roster: orchestration not installed/);
+    const json = f.run("status", ["--json"]);
+    assert.equal(json.status, 0, json.stderr);
+    assert.deepEqual(JSON.parse(json.stdout).roster, { state: "unavailable", diagnostic: "orchestration not installed" });
+    for (const [command, args] of [["sync", []], ["mode", ["legacy"]]]) {
+      const result = f.run(command, args, false);
+      assert.notEqual(result.status, 0);
       assert.match(result.stderr, /orchestrate-harnesses is not installed/);
     }
   });
@@ -1385,6 +1392,7 @@ describe("workbench setup", () => {
     const human = runStatus();
     assert.equal(human.status, 0, human.stderr);
     assert.match(human.stdout, new RegExp(`AWB update available: v${newerRelease.replaceAll(".", "\\.")}; run awb update`));
+    assert.ok(human.stdout.includes(`ok  Roster root: ${path.join(f.home, ".local/state/agent-workbench")}\n`));
     assert.deepEqual(f.json(marker), ["view", "@onsager/awb", "version", "--json", "--offline"]);
     fs.unlinkSync(marker);
 

@@ -2247,12 +2247,15 @@ export class Setup {
     }
   }
 
-  async loadRoster({ requireAbsoluteOverride = false } = {}) {
+  async loadRoster({ requireAbsoluteOverride = false, allowMissing = false } = {}) {
     if (this.rosterModule) return this.rosterModule;
     const skillRoot = path.join(this.home, ".agents", "skills");
     const orchestration = path.join(skillRoot, RULES_SKILL);
     const identityPath = path.join(orchestration, "scripts", "roster-identity.mjs");
-    if (!present(identityPath)) throw new Conflict("orchestrate-harnesses is not installed; install it before using lane roster commands or status");
+    if (!present(identityPath)) {
+      if (allowMissing) return null;
+      throw new Conflict("orchestrate-harnesses is not installed; install it before using lane roster commands");
+    }
     const identity = await import(pathToFileURL(identityPath).href);
     const override = process.env.AGENT_WORKBENCH_STATE_HOME || process.env.XDG_STATE_HOME;
     const env = override ? process.env : {};
@@ -2614,7 +2617,7 @@ export class Setup {
   async status({ json = false, verbose = false, internalSetup = false } = {}) {
     const [state, , private_] = this.preflight({ status: true, config: false });
     if (!state) throw new Conflict(notInstalled(this.home));
-    const roster = internalSetup ? null : await this.loadRoster();
+    const roster = internalSetup ? null : await this.loadRoster({ allowMissing: true });
     const template = read(this.template);
     const errors = [];
     const currentWorkers = present(this.workersPath) ? read(this.workersPath) : null;
@@ -2669,6 +2672,7 @@ export class Setup {
       launcher: this.launcher,
       agents: Object.fromEntries(Object.keys(state.agents).sort().map((name) => [name, this.agentPath(name)])),
     };
+    if (!internalSetup && !roster) report.roster = { state: "unavailable", diagnostic: "orchestration not installed" };
     if (roster) report.roster_root = this.rosterRoot;
     if (state.personal) {
       try {
@@ -2712,7 +2716,8 @@ export class Setup {
         add(identity.state === "valid" ? "ok" : "action needed", "Lane roster",
           `${report.identity_mode} (${report.identity_mode_state}); ${identity.state}${identity.generation ? `, generation ${identity.generation}` : ""}${report.roster_last_failure ? `; last sync failed: ${report.roster_last_failure}` : ""}${report.roster_stale ? "; last successful sync is missing or older than 24 hours" : ""}${report.roster_enrolment_warning ? `; warning: ${report.roster_enrolment_warning}` : ""}`,
           identity.state === "valid" ? "run awb sync to refresh" : "run awb sync");
-      }
+        add("ok", "Roster root", this.rosterRoot);
+      } else if (!internalSetup) add("optional", "roster", "orchestration not installed");
       if (windows) add(report.codex_instructions === "applied" ? "ok" : "action needed", "Codex instructions",
         report.codex_instructions, report.codex_instructions === "applied" ? "" : "run awb install");
       if (workersStatus === "applied") add("ok", "Resolved Worker configuration", "applied");
