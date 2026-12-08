@@ -52,6 +52,8 @@ function assertNoManagedHook(file, matcher) {
   const config = JSON.parse(fs.readFileSync(file, "utf8"));
   assert.equal((config.hooks?.PreToolUse ?? []).some((entry) => entry.matcher === matcher), false,
     `managed hook ${matcher} remains in ${file}`);
+  assert.doesNotMatch(JSON.stringify(config.hooks ?? {}), /workbench\.mjs|agent-workbench/,
+    `managed hook command remains in ${file}`);
 }
 function step(name, fn) {
   fn();
@@ -119,6 +121,10 @@ try {
     const after = fs.readFileSync(shared);
     assert.ok(after.includes(personal));
     assert.doesNotMatch(after.toString("utf8"), /Follow the user's current goal/);
+    const claudeInstructions = path.join(upgradeHome, ".claude/CLAUDE.md");
+    if (fs.existsSync(claudeInstructions)) {
+      assert.doesNotMatch(fs.readFileSync(claudeInstructions, "utf8"), /\.agents\/AGENTS\.md/);
+    }
     assertNoManagedHook(path.join(upgradeHome, ".codex/hooks.json"), "^exec_command$");
     assertNoManagedHook(path.join(upgradeHome, ".claude/settings.json"), ".*");
   });
