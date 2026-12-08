@@ -614,6 +614,7 @@ describe("workbench setup", () => {
     assert.equal(share.status, 1);
     assert.equal(share.stdout, "");
     assert.match(share.stderr, /awb share: .*share\.json|awb share: share requires POSIX/);
+    f.installOrchestration();
     const result = runLauncher(f.launcher, ["status", "--json"], { encoding: "utf8", env });
     assert.equal(result.status, 0, result.stderr);
     assert.equal(JSON.parse(result.stdout).private_bytes, 0);
@@ -736,15 +737,16 @@ describe("workbench setup", () => {
   test("personal provenance records the selected canonical skill tree and detects offline drift", () => {
     const f = new Fixture();
     const commit = "0123456789abcdef0123456789abcdef01234567";
+    const teamFragment = "{}\n";
     f.write(f.personalFile(), "rules\n");
-    f.write(f.personalFile("workers.d/team.yml"), "team\n");
+    f.write(f.personalFile("workers.d/team.yml"), teamFragment);
     f.personalCommit(commit);
     f.run("install");
     f.installOrchestration();
     const record = f.stateJson().personal;
     const files = {
       "AGENTS.md": hex(Buffer.from("rules\n")),
-      "workers.d/team.yml": hex(Buffer.from("team\n")),
+      "workers.d/team.yml": hex(Buffer.from(teamFragment)),
     };
     const manifest = `AGENTS.md\t${files["AGENTS.md"]}\nworkers.d/team.yml\t${files["workers.d/team.yml"]}\n`;
     assert.deepEqual(record.files, files);
@@ -761,7 +763,7 @@ describe("workbench setup", () => {
 
     fs.unlinkSync(f.personalFile("workers.d/team.yml"));
     assert.equal(status().personal.local_match, false);
-    f.write(f.personalFile("workers.d/team.yml"), "team\n");
+    f.write(f.personalFile("workers.d/team.yml"), teamFragment);
     f.write(f.personalFile("extra.txt"), "extra\n");
     assert.equal(status().personal.local_match, false);
     fs.unlinkSync(f.personalFile("extra.txt"));
