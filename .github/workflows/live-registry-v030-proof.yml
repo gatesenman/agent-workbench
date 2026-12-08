@@ -1,0 +1,65 @@
+name: Live registry v0.3.0 proof
+
+on:
+  pull_request:
+    paths:
+      - .github/workflows/live-registry-v030-proof.yml
+
+permissions:
+  contents: read
+
+jobs:
+  live-registry-proof:
+    if: github.event.pull_request.number == 358 && github.event.pull_request.draft == true
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.20'
+      - name: Verify npm latest and observe GitHub main
+        id: versions
+        shell: bash
+        run: |
+          set -euo pipefail
+          registry_result="$(curl --fail --silent --show-error https://registry.npmjs.org/@onsager%2Fawb)"
+          latest="$(node -e 'const p=JSON.parse(process.argv[1]); process.stdout.write(p["dist-tags"].latest ?? "")' "$registry_result")"
+          echo "npm registry dist-tags.latest: $latest"
+          test "$latest" = "0.3.0"
+          main_sha="$(curl --fail --silent --show-error https://api.github.com/repos/onsager-ai/agent-workbench/commits/main | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>process.stdout.write(JSON.parse(s).sha))')"
+          echo "Observed GitHub main SHA: $main_sha"
+          echo "latest=$latest" >> "$GITHUB_OUTPUT"
+          echo "main_sha=$main_sha" >> "$GITHUB_OUTPUT"
+          {
+            echo "- npm registry `dist-tags.latest`: **$latest**"
+            echo "- Observed GitHub `main` SHA: `$main_sha`"
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Run fresh live npx install and setup
+        env:
+          npm_config_yes: 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          export HOME="$(mktemp -d "$RUNNER_TEMP/awb-home.XXXXXX")"
+          mkdir -p "$HOME/.claude" "$HOME/.codex"
+          printf 'Fresh HOME: %s\n' "$HOME"
+          version="$(npx @onsager/awb@0.3.0 --version)"
+          printf 'npx version: %s\n' "$version"
+          test "$version" = "0.3.0"
+          setup_output="$(npx @onsager/awb@0.3.0 setup 2>&1)"
+          printf '%s\n' "$setup_output"
+          export SETUP_OUTPUT="$setup_output"
+          state="$HOME/.local/state/agent-workbench/state.json"
+          test -s "$state"
+          node --input-type=module - "$HOME" <<'NODE'
+          import fs from 'node:fs';
+          import path from 'node:path';
+          const home = process.argv[2];
+          const state = JSON.parse(fs.readFileSync(path.join(home, '.local/state/agent-workbench/state.json'), 'utf8'));
+          const claude = JSON.parse(fs.readFileSync(path.join(home, '.claude/settings.json'), 'utf8'));
+          const codex = JSON.parse(fs.readFileSync(path.join(home, '.codex/hooks.json'), 'utf8'));
+          if (state.release !== '0.3.0' || !state.hooks?.length || !state.codex_hooks?.length) throw new Error('setup did not record managed Claude and Codex hooks');
+          if (!Object.keys(claude.hooks ?? {}).length || !Object.keys(codex.hooks ?? {}).length) throw new Error('managed Claude or Codex hooks are absent from config');
+          if (!/Open \/hooks in Codex to review awb's hook registrations\./.test(process.env.SETUP_OUTPUT ?? '')) throw new Error('setup did not leave Codex trust awaiting human review');
+          console.log(`Verified ${state.hooks.length} managed Claude hook(s), ${state.codex_hooks.length} managed Codex hook(s), and Codex trust awaiting human review.`);
+          NODE
+          echo "PASS: live npm v0.3.0 install and setup applied managed Claude/Codex hooks; Codex trust awaits human review." >> "$GITHUB_STEP_SUMMARY"
