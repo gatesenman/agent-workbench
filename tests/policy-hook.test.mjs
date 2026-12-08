@@ -194,7 +194,8 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
   test("roster mode requires exact environment and top-level lineage for Manager send targets", () => {
     const manager = "roster-manager";
     const caller = "roster-child";
-    const env = { ...t3Env(caller), AGENT_WORKBENCH_STATE_HOME: path.join(directory, "state") };
+    const env = { ...t3Env(caller), NODE_OPTIONS: "--disable-warning=ExperimentalWarning",
+      AGENT_WORKBENCH_STATE_HOME: path.join(directory, "state") };
     configureRosterMode([{ id: "manager-lane", name: "Manager", state: "active", role: "lane", host: "logical-host",
       env: "env-1", thread: manager, harness: "claude", previous_threads: [], paths: [], repos: [] }]);
     mapT3Sessions(env.T3CODE_HOME, caller, { relationshipToParent: "subagent", parentThreadId: "parent" }, [], "claudeAgent");
@@ -226,7 +227,7 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
         fs.writeFileSync(path.join(identityDirectory, "identity-mode.json"), JSON.stringify({ mode: "roster" }));
         if (state === "invalid") fs.writeFileSync(path.join(identityDirectory, "roster.json"), "{ invalid snapshot");
         configureChief({ environment: "env-1", thread: chief }, [manager]);
-        const env = { ...t3Env(manager), AGENT_WORKBENCH_STATE_HOME: stateHome };
+        const env = { ...t3Env(manager), NODE_OPTIONS: "--disable-warning=ExperimentalWarning", AGENT_WORKBENCH_STATE_HOME: stateHome };
         mapT3Sessions(env.T3CODE_HOME, manager, { relationshipToParent: null },
           host === "codex" ? [`session-${manager}`] : [], driver);
         if (host === "codex") {
@@ -268,7 +269,8 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
     const manager = "selected-state-legacy-manager";
     const chief = "selected-state-legacy-chief";
     configureChief({ environment: "env-1", thread: chief }, [manager]);
-    const env = { ...t3Env(manager), AGENT_WORKBENCH_STATE_HOME: stateHome };
+    const env = { ...t3Env(manager), NODE_OPTIONS: "--disable-warning=ExperimentalWarning",
+      AGENT_WORKBENCH_STATE_HOME: stateHome };
     const event = { hook_event_name: "PreToolUse", session_id: manager, tool_name: "mcp__t3_code__t3_thread_send",
       tool_input: { threadId: chief, environmentId: "env-1", mode: "queue", message: "Routine update." } };
     const output = invoke(JSON.stringify(event), env);
@@ -280,7 +282,8 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
     for (const [host, driver] of [["claude", "claudeAgent"], ["codex", "codex"], ["antigravity", "antigravity"]]) {
       const manager = `roster-${host}-manager`;
       const caller = `roster-${host}-child`;
-      const env = { ...t3Env(caller), AGENT_WORKBENCH_STATE_HOME: path.join(directory, "state") };
+      const env = { ...t3Env(caller), NODE_OPTIONS: "--disable-warning=ExperimentalWarning",
+        AGENT_WORKBENCH_STATE_HOME: path.join(directory, "state") };
       configureRosterMode([{ id: `lane-${host}`, name: host, state: "active", role: "lane", host: "logical-host",
         env: "env-1", thread: manager, harness: host, previous_threads: [], paths: [], repos: [] }]);
       mapT3Sessions(env.T3CODE_HOME, manager, { relationshipToParent: null }, [], driver);
@@ -301,7 +304,8 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
   test("roster Chief correlation accepts a previous owner only within 30 days", () => {
     const chief = "chief-current";
     const previous = "chief-old";
-    const env = { ...t3Env(chief), AGENT_WORKBENCH_STATE_HOME: path.join(directory, "state") };
+    const env = { ...t3Env(chief), NODE_OPTIONS: "--disable-warning=ExperimentalWarning",
+      AGENT_WORKBENCH_STATE_HOME: path.join(directory, "state") };
     const daysAgo = (days) => new Date(Date.now() - days * 24 * 60 * 60 * 1000).toISOString();
     const makeRoster = (movedAt) => [{ id: "chief-of-staff", name: "Chief", state: "active", role: "chief_pm",
       host: "logical-host", env: "env-1", thread: chief, harness: "claude",
