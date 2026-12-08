@@ -9,6 +9,7 @@ import { denialLane, denialModel } from "./denial-metadata.mjs";
 import { shadowSignWbMsg } from "./wb-msg-signing.mjs";
 import { CONFIG_MISSING, delegateTier, resolvePath, selectWorkerProfile, t3HasActiveBackgroundWork, t3Thread, topLevelT3Thread, t3WorkerTier } from "./worker-context.mjs";
 import { decodeRosterSnapshot } from "../../workbench-setup/scripts/roster-snapshot.mjs";
+import { readIdentityMode } from "../../workbench-setup/scripts/roster-sync.mjs";
 
 const [nodeMajor, nodeMinor] = process.versions.node.split(".").map(Number);
 if (nodeMajor < 22 || (nodeMajor === 22 && nodeMinor < 20)) {
@@ -441,6 +442,11 @@ function chiefInboxAdmits(chief, parsed, eta, allowCorrelatedStatus, rosterLane)
     return footer?.re?.startsWith(prefix) && /^[1-9]\d*$/.test(footer.re.slice(prefix.length));
   });
   return correlated && (footer.kind === "result" || (allowCorrelatedStatus && footer.kind === "status" && eta));
+}
+
+function denyChiefAdmission() {
+  return "Chief PM requires a final WB_MSG footer with kind=decision-request, kind=blocked, kind=alert, " +
+    "or kind=result with re in Chief PM's WB_MSG ID format. Record routine status and heartbeats in Ostrom or your own thread.";
 }
 
 function isManagerSendTarget(workers, event, input, targetThread, caller) {
@@ -1699,19 +1705,14 @@ function antigravityManager(thread, row) {
 }
 
 function rosterIdentityState() {
-  let bytes;
-  try {
-    bytes = readLocalStateBytes(path.join(policyStateDirectory(), "identity-mode.json"), 4096);
-  } catch (error) { return error.code === "ENOENT" ? { mode: "legacy" } : { mode: "roster", unavailable: true }; }
-  let mode;
-  try { mode = JSON.parse(bytes.toString("utf8")).mode; }
-  catch { return { mode: "roster", unavailable: true }; }
-  if (mode === "legacy") return { mode };
-  if (!["shadow", "roster"].includes(mode)) return { mode: "roster", unavailable: true };
+  const identity = readIdentityMode(path.join(policyStateDirectory(), "identity-mode.json"));
+  if (identity.mode === "legacy") return { mode: "legacy" };
   try {
     const rosterBytes = readLocalStateBytes(path.join(policyStateDirectory(), "roster.json"), 40 * 1024);
-    return { mode, ...decodeRosterSnapshot(rosterBytes) };
-  } catch { return { mode, unavailable: true }; }
+    return { mode: identity.mode, ...decodeRosterSnapshot(rosterBytes) };
+  } catch {
+    return identity.mode === "roster" ? { mode: "legacy", explicitRosterUnavailable: true } : { mode: "shadow" };
+  }
 }
 
 function rosterOwner(identity, environment, thread) {
@@ -2927,6 +2928,11 @@ async function main() {
           (roster.mode === "roster" && !rosterChiefLane && targetsInbox(legacyChief, target, environment));
         const coordinator = policy.inbox_intake?.coordinator;
         queueInbox = Boolean(coordinator && (toChief || targetsInbox(coordinator, target, environment)));
+        if (roster.explicitRosterUnavailable && target === legacyChief?.thread &&
+            !chiefInboxAdmits(legacyChief, parsed, resolveEta(input?.message, parsed, identity).eta, !queueInbox)) {
+          emitPreToolUse("deny", denyChiefAdmission(), RULE.chiefInbox);
+          return;
+        }
         if (sendingWorker && target && input.mode !== "queue" &&
             (queueInbox || isManagerSendTarget(workers, event, input, target, caller))) {
           role = "worker";
@@ -2955,10 +2961,13 @@ async function main() {
       }
       if (mainLoop && !workerContext && toChief && !chiefInboxAdmits(chief, parsed, eta, !queueInbox,
         roster.mode === "roster" ? rosterChiefLane : undefined)) {
-        const replyKinds = queueInbox ? "or kind=result with re in Chief PM's WB_MSG ID format." :
-          "kind=result with re in Chief PM's WB_MSG ID format, or kind=status with the same re format and a valid UTC ETA (YYYY-MM-DDTHH:MMZ).";
-        emitPreToolUse("deny", "Chief PM requires a final WB_MSG footer with kind=decision-request, kind=blocked, kind=alert, " +
-          replyKinds + " Record routine status and heartbeats in Ostrom or your own thread.", RULE.chiefInbox);
+        if (queueInbox) {
+          emitPreToolUse("deny", denyChiefAdmission(), RULE.chiefInbox);
+        } else {
+          emitPreToolUse("deny", "Chief PM requires a final WB_MSG footer with kind=decision-request, kind=blocked, kind=alert, " +
+            "kind=result with re in Chief PM's WB_MSG ID format, or kind=status with the same re format and a valid UTC ETA (YYYY-MM-DDTHH:MMZ). " +
+            "Record routine status and heartbeats in Ostrom or your own thread.", RULE.chiefInbox);
+        }
         return;
       }
       if (queueInbox && !validSendMode(input.mode)) {

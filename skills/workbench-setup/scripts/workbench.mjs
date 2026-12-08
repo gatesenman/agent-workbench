@@ -20,7 +20,7 @@ import { CLAUDE_T3_SEND_MATCHER } from "./claude-hook-matchers.mjs";
 import { runDecide } from "./decide.mjs";
 import { runTriageReport, triageHelp } from "./prompt-triage.mjs";
 import { validateRules } from "./typed-rules.mjs";
-import { rosterStatus, setIdentityMode, syncRoster as runRosterSync } from "./roster-sync.mjs";
+import { identityMode, readLocalRoster, rosterStatus, setIdentityMode, syncRoster as runRosterSync } from "./roster-sync.mjs";
 
 const [nodeMajor, nodeMinor] = process.versions.node.split(".").map(Number);
 if (nodeMajor < 22 || (nodeMajor === 22 && nodeMinor < 20)) {
@@ -2564,7 +2564,9 @@ export class Setup {
       const result = this.withLock(() => this.syncRoster());
       console.log(`roster sync accepted generation ${result.generation}`);
     } catch (error) {
-      console.warn(`warning: roster sync failed: ${error.message}`);
+      if (error.message !== "ostrom executable is missing from PATH" || identityMode(this.home) !== "legacy" || readLocalRoster(this.home)) {
+        console.warn(`warning: roster sync failed: ${error.message}`);
+      }
     }
     if (fromSetup) this.status({ internalSetup: true });
     if (preserveCodex || (fromSetup && needsTrust)) {

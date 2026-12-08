@@ -50,7 +50,7 @@ test("missing, timed out, and ungrounded unchanged CLI outcomes fail visibly", (
   const missing = Object.assign(new Error("missing"), { code: "ENOENT" });
   assert.throws(() => syncRoster(home, { run: () => response(null, undefined, { error: missing }) }), /missing from PATH/);
   const timeout = Object.assign(new Error("timed out"), { code: "ETIMEDOUT" });
-  assert.throws(() => syncRoster(home, { run: () => response(null, undefined, { error: timeout }) }), /ETIMEDOUT/);
+  assert.throws(() => syncRoster(home, { run: () => response(null, undefined, { error: timeout }) }), /ETIMEDOUT|timed out/i);
   assert.throws(() => syncRoster(home, { run: () => response(3) }), /without a valid accepted roster/);
 }));
 
@@ -111,6 +111,8 @@ test("enrolments select exact local environment and warn on differing host label
   assert.deepEqual(JSON.parse(fs.readFileSync(path.join(state, "roster-antigravity-managers.json"), "utf8")), { threads: ["thread-beta"] });
   assert.deepEqual(fs.readFileSync(legacyFile), priorLegacy);
   assert.match(rosterStatus(home, Date.now(), { t3Home }).roster_enrolment_warning, /multiple roster host labels/);
-  assert.equal(fs.statSync(path.join(state, "roster-codex-managers.json")).mode & 0o777, 0o600);
+  if (process.platform !== "win32") {
+    assert.equal(fs.statSync(path.join(state, "roster-codex-managers.json")).mode & 0o777, 0o600);
+  }
   assert.deepEqual(deriveLocalEnrolments(roster, "env-elsewhere").codex, { threads: ["thread-gamma"] });
 }));

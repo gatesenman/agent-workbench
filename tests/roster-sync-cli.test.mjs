@@ -29,7 +29,7 @@ process.exit(code);
     T3CODE_HOME: path.join(home, ".t3") };
   const installed = path.join(home, ".agents/skills/workbench-setup/scripts");
   fs.mkdirSync(path.dirname(installed), { recursive: true });
-  fs.symlinkSync(INSTALLED_SCRIPTS, installed, "dir");
+  fs.cpSync(INSTALLED_SCRIPTS, installed, { recursive: true });
   fs.mkdirSync(path.join(baseEnv.T3CODE_HOME, "userdata"), { recursive: true });
   fs.writeFileSync(path.join(baseEnv.T3CODE_HOME, "userdata/environment-id"), "env-local\n");
   const run = (extra = {}) => spawnSync(process.execPath, [CLI, "--home", home, "sync"], { encoding: "utf8", env: { ...baseEnv, ...extra } });
@@ -51,11 +51,11 @@ process.exit(code);
   }
 });
 
-test("public awb mode command writes selected-home identity state", { skip: windows }, () => {
+test("public awb mode command writes selected-home identity state", () => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "awb-mode-cli-"));
   const installed = path.join(home, ".agents/skills/workbench-setup/scripts");
   fs.mkdirSync(path.dirname(installed), { recursive: true });
-  fs.symlinkSync(INSTALLED_SCRIPTS, installed, "dir");
+  fs.cpSync(INSTALLED_SCRIPTS, installed, { recursive: true });
   try {
     const roster = path.join(home, ".local/state/agent-workbench/roster.json");
     fs.mkdirSync(path.dirname(roster), { recursive: true });

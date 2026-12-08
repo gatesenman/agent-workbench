@@ -203,6 +203,10 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       const payload = { hook_event_name: "PreToolUse", session_id: "child-session", tool_name: "mcp__t3-code__t3_thread_send",
         tool_input: { threadId: manager, environmentId, mode: "auto", message: "Checking in." } };
       const result = run(JSON.stringify(payload), { env, args: ["--workers", workers, "--host", "claude"] });
+      if (environmentId === "env-other") {
+        assert.equal(result.stdout, "", "an environment mismatch is an allow outcome");
+        return null;
+      }
       return JSON.parse(result.stdout).hookSpecificOutput;
     };
     assert.match(sendCall("env-1").permissionDecisionReason, /Retry with mode: "queue"/);
@@ -218,6 +222,7 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       ["antigravity", "antigravity", "antigravity"],
     ];
     for (const state of ["missing", "invalid"]) {
+      let firstDenial;
       for (const [name, host, driver] of cases) {
         const manager = `identity-${state}-${name}`;
         const selectedHome = path.join(directory, `selected-${state}-${name}`);
@@ -251,6 +256,8 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
         const reason = host === "antigravity" ? output.reason : output.hookSpecificOutput.permissionDecisionReason;
         assert.equal(host === "antigravity" ? output.decision : output.hookSpecificOutput.permissionDecision, "deny", `${state}/${name}`);
         assert.match(reason, /^Chief PM requires a final WB_MSG footer/, `${state}/${name}: ${reason}`);
+        if (firstDenial === undefined) firstDenial = reason;
+        else assert.equal(reason, firstDenial, `${state}/${name} must retain the Chief PM admission denial as the first denial`);
       }
     }
   });

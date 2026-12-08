@@ -61,18 +61,19 @@ export function deriveLocalEnrolments(snapshot, environment) {
     warning: hostLabels.length > 1 ? `multiple roster host labels in local environment: ${hostLabels.join(", ")}` : null };
 }
 
-export function identityMode(home) {
+export function readIdentityMode(file) {
   try {
-    const data = JSON.parse(readBounded(modePath(home), 4096).toString("utf8"));
-    return ["legacy", "shadow", "roster"].includes(data.mode) ? data.mode : "legacy";
-  } catch { return "legacy"; }
+    const data = JSON.parse(readBounded(file, 4096).toString("utf8"));
+    if (!["legacy", "shadow", "roster"].includes(data.mode)) throw new Error("identity mode is invalid");
+    return { mode: data.mode, state: "valid" };
+  } catch (error) {
+    return error.code === "ENOENT" ? { mode: "legacy", state: "default" } :
+      { mode: "legacy", state: "invalid", error: error.message };
+  }
 }
 
-function identityModeState(home) {
-  try {
-    const data = JSON.parse(readBounded(modePath(home), 4096).toString("utf8"));
-    return ["legacy", "shadow", "roster"].includes(data.mode) ? "valid" : "invalid";
-  } catch (error) { return error.code === "ENOENT" ? "default" : "invalid"; }
+export function identityMode(home, stateDirectory = stateRoot(home)) {
+  return readIdentityMode(path.join(stateDirectory, "agent-workbench", "identity-mode.json")).mode;
 }
 
 export function setIdentityMode(home, mode) {
@@ -139,6 +140,7 @@ export function syncRoster(home, { run = spawnSync, now = () => new Date().toISO
 export function rosterStatus(home, now = Date.now(), { t3Home } = {}) {
   const record = readRecord(home);
   const roster = readLocalRoster(home);
+  const identity = readIdentityMode(modePath(home));
   const environment = localEnvironment(home, t3Home);
   const enrolments = roster ? deriveLocalEnrolments(roster.snapshot, environment) : undefined;
   const last = Date.parse(record.synced_at ?? "");
@@ -159,8 +161,9 @@ export function rosterStatus(home, now = Date.now(), { t3Home } = {}) {
     }
   } catch (error) { if (error.code !== "ENOENT") shadow = { error: error.message }; }
   return {
-    identity_mode: identityMode(home),
-    identity_mode_state: identityModeState(home),
+    identity_mode: identity.mode,
+    identity_mode_state: identity.state,
+    ...(identity.error ? { identity_mode_error: identity.error } : {}),
     roster: roster ? { state: "valid", generation: roster.snapshot.generation } :
       { state: fs.existsSync(rosterPath(home)) ? "invalid" : "missing" },
     roster_last_success_at: record.synced_at ?? null,
