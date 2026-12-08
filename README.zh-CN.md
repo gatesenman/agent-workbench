@@ -9,6 +9,8 @@
 
 # Agent Workbench
 
+可以把你使用的编码工具看作提供工人的工厂；Agent Workbench 会安装工作规则和工头手册，帮助拆分任务并检查结果。运行 `npm install -g @onsager/awb && awb setup` 即可完成安装。智能体由 Claude Code 或 Codex 运行，AWB 负责提供工作流程和配置。
+
 Agent Workbench 为 Codex 和 Claude Code 提供一组可移植的 skill，帮助 Manager（负责规划和验收的主会话）把工程任务分配给 Worker（执行任务的子会话），并跟踪跨会话、跨机器的交接。
 
 ## 为什么要用
@@ -68,7 +70,7 @@ Agent Workbench 为 Codex 和 Claude Code 提供一组可移植的 skill，帮�
 
 运行 `awb lanes` 查看你发起且仍处于打开状态的 PR，以及本地 worktree。
 
-手动安装 skill、更新、安装到项目本地、使用 `awb prune` 清理以及详细配置，见[参考文档](docs/reference.md)。设置过程不会安装智能体工具，也不会为 harness 完成身份验证。
+Claude Pro/Max、ChatGPT Plus/Pro 和 DeepSeek API 的 Worker 配置方法见[Worker 服务商设置指南](docs/worker-provider-setup.md)。使用 T3 跨服务商运行 Worker 是可选项；Claude Code 和 Codex 也可以直接运行各自的本机 subagent。手动安装 skill、更新、安装到项目本地、使用 `awb prune` 清理以及详细配置，见[参考文档](docs/reference.md)。设置过程不会安装智能体工具，也不会为 harness 完成身份验证。
 
 使用网关或 CC Switch 的用户，可以复制[通用 Worker 配置](docs/reference.md#neutral-profile-for-provider-switching)，使用普通 Worker 名称，并遵循服务商提供的模型别名。
 

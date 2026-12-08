@@ -9,6 +9,8 @@ English | [简体中文](README.zh-CN.md)
 
 # Agent Workbench
 
+Think of your coding tool as the factory that provides the workers; Agent Workbench installs the work rules and the foreman’s playbook for splitting up and checking a job. Install it with `npm install -g @onsager/awb && awb setup`. Claude Code and Codex run the agents; AWB supplies their workflow and configuration.
+
 CLI skills and policy hooks that help Claude Code and Codex delegate coding tasks and check the results.
 
 [onsager-ai/agent-workbench on GitHub](https://github.com/onsager-ai/agent-workbench) · [`@onsager/awb` on npm](https://www.npmjs.com/package/@onsager/awb)
@@ -83,7 +85,7 @@ You’ll need Linux, macOS, or Windows, Node.js 22.20 or newer, Git, and Claude 
    awb lanes
    ```
 
-For handoffs and comparisons with other tools, see the [overview](docs/overview.md). For manual and project-local installs, updates, and branch cleanup, see the [reference](docs/reference.md). It also explains how to set up [Worker profiles for switching providers](docs/reference.md#neutral-profile-for-provider-switching).
+For provider-specific setup with Claude Pro/Max, ChatGPT Plus/Pro, or DeepSeek API, see the [Worker provider setup guide](docs/worker-provider-setup.md). Using T3 for cross-provider Worker tiers is optional; Claude Code and Codex also run their native local subagents without T3. For handoffs and comparisons with other tools, see the [overview](docs/overview.md). For manual and project-local installs, updates, and branch cleanup, see the [reference](docs/reference.md). It also explains how to set up [Worker profiles for switching providers](docs/reference.md#neutral-profile-for-provider-switching).
 
 ## What setup changes
 
