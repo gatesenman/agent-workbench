@@ -13,6 +13,7 @@ import { Worker } from "node:worker_threads";
 
 import { windows, writeNodeTool } from "./fixtures/executables.mjs";
 import { workerBundle } from "../skills/workbench-setup/scripts/workbench.mjs";
+import { rosterStatus } from "../skills/workbench-setup/scripts/roster-sync.mjs";
 
 const sampleMessageRef = (threadSuffix, ordinal) => [threadSuffix, ordinal].join(":");
 
@@ -205,6 +206,74 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
     };
     assert.match(sendCall("env-1").permissionDecisionReason, /Retry with mode: "queue"/);
     assert.equal(sendCall("env-other").permissionDecision ?? "allow", "allow");
+  });
+
+  test("unusable explicit roster snapshots preserve queued legacy Chief denial across harnesses", () => {
+    const chief = "configured-legacy-chief";
+    const cases = [
+      ["claude-native", "claude", "claudeAgent"],
+      ["claude-deferred", "claude", "claudeAgent"],
+      ["codex", "codex", "codex"],
+      ["antigravity", "antigravity", "antigravity"],
+    ];
+    for (const state of ["missing", "invalid"]) {
+      for (const [name, host, driver] of cases) {
+        const manager = `identity-${state}-${name}`;
+        const selectedHome = path.join(directory, `selected-${state}-${name}`);
+        const stateHome = path.join(selectedHome, ".local/state");
+        const identityDirectory = path.join(stateHome, "agent-workbench");
+        fs.mkdirSync(identityDirectory, { recursive: true });
+        fs.writeFileSync(path.join(identityDirectory, "identity-mode.json"), JSON.stringify({ mode: "roster" }));
+        if (state === "invalid") fs.writeFileSync(path.join(identityDirectory, "roster.json"), "{ invalid snapshot");
+        configureChief({ environment: "env-1", thread: chief }, [manager]);
+        const env = { ...t3Env(manager), AGENT_WORKBENCH_STATE_HOME: stateHome };
+        mapT3Sessions(env.T3CODE_HOME, manager, { relationshipToParent: null },
+          host === "codex" ? [`session-${manager}`] : [], driver);
+        if (host === "codex") {
+          const file = path.join(stateHome, "agent-workbench", "codex-managers.json");
+          fs.mkdirSync(path.dirname(file), { recursive: true });
+          fs.writeFileSync(file, JSON.stringify({ sessions: [`session-${manager}`], threads: [manager] }));
+        } else if (host === "antigravity") {
+          const file = path.join(stateHome, "agent-workbench", "antigravity-managers.json");
+          fs.mkdirSync(path.dirname(file), { recursive: true });
+          fs.writeFileSync(file, JSON.stringify({ threads: [manager] }));
+        }
+        const input = { threadId: chief, environmentId: "env-1", mode: "queue", message: "Routine update." };
+        const event = host === "antigravity" ? { toolCall: { name: "mcp_t3-code_t3_thread_send", args: input } } : {
+          hook_event_name: "PreToolUse", session_id: host === "codex" ? `session-${manager}` : manager,
+          ...(name === "claude-deferred" ? { agent_id: null } : {}),
+          tool_name: name === "claude-deferred" ? "mcp__t3_code_direct__t3_thread_send" : "mcp__t3_code__t3_thread_send",
+          tool_input: input,
+        };
+        const result = run(JSON.stringify(event), { env, args: ["--workers", workers, "--host", host] });
+        const output = JSON.parse(result.stdout);
+        const reason = host === "antigravity" ? output.reason : output.hookSpecificOutput.permissionDecisionReason;
+        assert.equal(host === "antigravity" ? output.decision : output.hookSpecificOutput.permissionDecision, "deny", `${state}/${name}`);
+        assert.match(reason, /^Chief PM requires a final WB_MSG footer/, `${state}/${name}: ${reason}`);
+      }
+    }
+  });
+
+  test("invalid identity mode status and hook both select legacy policy from the selected state directory", () => {
+    const selectedHome = path.join(directory, "selected-invalid-mode-home");
+    const stateHome = path.join(selectedHome, ".local/state");
+    const identityDirectory = path.join(stateHome, "agent-workbench");
+    fs.mkdirSync(identityDirectory, { recursive: true });
+    fs.writeFileSync(path.join(identityDirectory, "identity-mode.json"), "{ invalid JSON");
+    const status = rosterStatus(selectedHome);
+    assert.equal(status.identity_mode, "legacy");
+    assert.equal(status.identity_mode_state, "invalid");
+    assert.match(status.identity_mode_error, /JSON|read|regular file/i);
+
+    const manager = "selected-state-legacy-manager";
+    const chief = "selected-state-legacy-chief";
+    configureChief({ environment: "env-1", thread: chief }, [manager]);
+    const env = { ...t3Env(manager), AGENT_WORKBENCH_STATE_HOME: stateHome };
+    const event = { hook_event_name: "PreToolUse", session_id: manager, tool_name: "mcp__t3_code__t3_thread_send",
+      tool_input: { threadId: chief, environmentId: "env-1", mode: "queue", message: "Routine update." } };
+    const output = invoke(JSON.stringify(event), env);
+    assert.equal(output.permissionDecision, "deny");
+    assert.match(output.permissionDecisionReason, /^Chief PM requires a final WB_MSG footer/);
   });
 
   test("roster Manager send checks preserve lineage across Claude, Codex, and Antigravity", () => {

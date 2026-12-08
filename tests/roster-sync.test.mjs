@@ -73,6 +73,23 @@ test("mode defaults to legacy and roster mode requires a valid local snapshot", 
   assert.ok(readLocalRoster(home));
 }));
 
+test("invalid identity mode reports legacy selection and its read error", () => fixture((home) => {
+  const state = path.join(home, ".local/state/agent-workbench");
+  fs.mkdirSync(state, { recursive: true });
+  const mode = path.join(state, "identity-mode.json");
+  for (const makeUnreadable of [
+    () => fs.writeFileSync(mode, "{ invalid json"),
+    () => { fs.rmSync(mode); fs.mkdirSync(mode); },
+  ]) {
+    fs.rmSync(mode, { recursive: true, force: true });
+    makeUnreadable();
+    const status = rosterStatus(home);
+    assert.equal(status.identity_mode, "legacy");
+    assert.equal(status.identity_mode_state, "invalid");
+    assert.match(status.identity_mode_error, /JSON|regular file|directory|read/i);
+  }
+}));
+
 test("enrolments select exact local environment and warn on differing host labels", () => fixture((home) => {
   const t3Home = path.join(home, ".t3");
   fs.mkdirSync(path.join(t3Home, "userdata"), { recursive: true });
