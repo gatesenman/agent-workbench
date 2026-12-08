@@ -20,6 +20,7 @@ import { CLAUDE_T3_SEND_MATCHER } from "./claude-hook-matchers.mjs";
 import { runDecide } from "./decide.mjs";
 import { runTriageReport, triageHelp } from "./prompt-triage.mjs";
 import { validateRules } from "./typed-rules.mjs";
+import { rosterStatus, setIdentityMode, syncRoster as runRosterSync } from "./roster-sync.mjs";
 
 const [nodeMajor, nodeMinor] = process.versions.node.split(".").map(Number);
 if (nodeMajor < 22 || (nodeMajor === 22 && nodeMinor < 20)) {
@@ -2246,6 +2247,13 @@ export class Setup {
     }
   }
 
+  syncRoster() {
+    for (const name of ["roster.json", "roster-status.json", "identity-mode.json", "roster-codex-managers.json", "roster-antigravity-managers.json"]) {
+      inspect(path.join(this.root, name), this.home);
+    }
+    return runRosterSync(this.home);
+  }
+
   backup(name, target) {
     const backups = path.join(this.root, "backups");
     mkdirLeaf(backups, 0o700);
@@ -2552,6 +2560,12 @@ export class Setup {
     }
     if (this.isRealHome && !onPath) this.printPathHint(name);
     refreshAntigravityWorkspaces(this, { skipWorkspace });
+    try {
+      const result = this.withLock(() => this.syncRoster());
+      console.log(`roster sync accepted generation ${result.generation}`);
+    } catch (error) {
+      console.warn(`warning: roster sync failed: ${error.message}`);
+    }
     if (fromSetup) this.status({ internalSetup: true });
     if (preserveCodex || (fromSetup && needsTrust)) {
       console.log("Open /hooks in Codex to review awb's hook registrations.");
@@ -2599,6 +2613,7 @@ export class Setup {
     const { commit: rulesCommit, drift: rulesDrift } = this.policyRulesStatus(state, currentWorkers);
     const report = {
       installed_version: state.version, available_version: VERSION,
+      ...rosterStatus(this.home),
       installed_release: state.release ?? null, available_release: RELEASE,
       installed_template_hash: state.template_hash,
       available_template_hash: digest(template),
@@ -2652,6 +2667,10 @@ export class Setup {
       const templateCurrent = state.template_hash === digest(template) && state.version === VERSION;
       add(setupCurrent ? "ok" : "action needed", "Setup", setupCurrent ? `v${RELEASE} is current` : "setup files need refreshing",
         setupCurrent ? "" : "run awb install");
+      const identity = report.roster;
+      add(identity.state === "valid" ? "ok" : "action needed", "Lane roster",
+        `${report.identity_mode} (${report.identity_mode_state}); ${identity.state}${identity.generation ? `, generation ${identity.generation}` : ""}${report.roster_last_failure ? `; last sync failed: ${report.roster_last_failure}` : ""}${report.roster_stale ? "; last successful sync is missing or older than 24 hours" : ""}${report.roster_enrolment_warning ? `; warning: ${report.roster_enrolment_warning}` : ""}`,
+        identity.state === "valid" ? "run awb sync to refresh" : "run awb sync");
       if (windows) add(report.codex_instructions === "applied" ? "ok" : "action needed", "Codex instructions",
         report.codex_instructions, report.codex_instructions === "applied" ? "" : "run awb install");
       if (workersStatus === "applied") add("ok", "Resolved Worker configuration", "applied");
@@ -3081,6 +3100,8 @@ const COMMANDS = {
   decide: "Evaluate a decision from JSON on stdin using the configured System One provider",
   triage: "Report local Claude prompt triage",
   version: "Print the installed Agent Workbench version",
+  sync: "Fetch and validate the Ostrom lane roster snapshot",
+  mode: "Set lane identity mode (legacy, shadow, or roster)",
 };
 const USAGE = "usage: awb [--home HOME] [--skills-cmd SKILLS_CMD] [--cwd CWD] " +
   `{${Object.keys(COMMANDS).join(",")}}`;
@@ -3113,6 +3134,10 @@ function parseArguments(argv) {
       fail(`unrecognized arguments: ${argv[index]}`);
     } else if (options.command === undefined) {
       options.command = flag;
+      if (flag === "mode") {
+        options.subcommandArgs = [argv[++index]].filter((value) => value !== undefined);
+        continue;
+      }
       if (["ops", "prune", "escalate", "share", "rules", "decide", "triage"].includes(flag)) {
         options.subcommandArgs = argv.slice(index + 1);
         if (flag === "decide" && options.subcommandArgs.some((arg) => arg === "--help" || arg === "-h")) {
@@ -3159,6 +3184,10 @@ function printHelp(command) {
     console.log("usage: awb decide [--home HOME]\n\nRead one JSON item or an array from stdin and print advisory choices as JSON.");
   } else if (command === "triage") {
     console.log(triageHelp);
+  } else if (command === "sync") {
+    console.log("usage: awb sync [--home HOME]\n\nFetch a validated roster snapshot using ostrom roster snapshot.");
+  } else if (command === "mode") {
+    console.log("usage: awb mode <legacy|shadow|roster> [--home HOME]");
   } else if (!command) {
     console.log(`${USAGE}\n\nCommands:`);
     for (const [name, description] of Object.entries(COMMANDS)) console.log(`  ${name.padEnd(10)} ${description}`);
@@ -3182,6 +3211,26 @@ export async function main(argv = process.argv.slice(2)) {
   if (args.help) { printHelp(args.helpCommand ?? (args.command === "help" ? undefined : args.command)); return 0; }
   try {
     if (args.command === "version") { console.log(RELEASE); return 0; }
+    if (args.command === "sync") {
+      const setup = new Setup(args.home);
+      const result = setup.withLock(() => setup.syncRoster());
+      console.log(`roster ${result.unchanged ? "unchanged" : "accepted"} at generation ${result.generation}`);
+      return 0;
+    }
+    if (args.command === "mode") {
+      const mode = args.subcommandArgs?.[0];
+      if (args.subcommandArgs?.length !== 1 || !["legacy", "shadow", "roster"].includes(mode)) {
+        throw new Conflict("usage: awb mode <legacy|shadow|roster>");
+      }
+      const setup = new Setup(args.home);
+      setup.withLock(() => {
+        inspect(path.join(setup.root, "identity-mode.json"), setup.home);
+        inspect(path.join(setup.root, "roster.json"), setup.home);
+        setIdentityMode(setup.home, mode);
+      });
+      console.log(`lane identity mode: ${mode}`);
+      return 0;
+    }
     if (args.command === "prune") return runPrune(args.subcommandArgs);
     if (args.command === "escalate") return runEscalate(args.subcommandArgs, { home: args.home });
     if (args.command === "share") return runShare(args.subcommandArgs, args.home);

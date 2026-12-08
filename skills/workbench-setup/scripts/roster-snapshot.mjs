@@ -52,6 +52,7 @@ function validateLane(lane, index) {
     if (lane[field] !== null) requireString(lane[field], `${label}.${field}`);
   }
   if (!new Set(["claude", "codex", "antigravity", null]).has(lane.harness)) throw new RosterSnapshotError(`${label}.harness is invalid`);
+  if (lane.state === "parked" && lane.harness !== null) throw new RosterSnapshotError(`${label}.harness must be null for a parked lane`);
   if (lane.state === "active" && lane.role !== "observer" && [lane.host, lane.env, lane.thread].some((value) => value === null)) {
     throw new RosterSnapshotError(`${label} active owned lane requires host, env, and thread`);
   }

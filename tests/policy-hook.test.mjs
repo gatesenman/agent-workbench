@@ -180,6 +180,80 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
     fs.writeFileSync(workers, JSON.stringify(bundle));
   }
 
+  function configureRosterMode(lanes) {
+    const root = path.join(directory, "state", "agent-workbench");
+    fs.mkdirSync(root, { recursive: true });
+    fs.writeFileSync(path.join(root, "identity-mode.json"), JSON.stringify({ mode: "roster" }));
+    fs.writeFileSync(path.join(root, "roster.json"), JSON.stringify({
+      schema: "ostrom-roster/v1", generation: 1, as_of: "2026-12-08T00:00:00Z", generated_at: "2026-12-08T00:00:00Z", lanes,
+    }));
+    return root;
+  }
+
+  test("roster mode requires exact environment and top-level lineage for Manager send targets", () => {
+    const manager = "roster-manager";
+    const caller = "roster-child";
+    const env = { ...t3Env(caller), AGENT_WORKBENCH_STATE_HOME: path.join(directory, "state") };
+    configureRosterMode([{ id: "manager-lane", name: "Manager", state: "active", role: "lane", host: "logical-host",
+      env: "env-1", thread: manager, harness: "claude", previous_threads: [], paths: [], repos: [] }]);
+    mapT3Sessions(env.T3CODE_HOME, caller, { relationshipToParent: "subagent", parentThreadId: "parent" }, [], "claudeAgent");
+    const sendCall = (environmentId) => {
+      const payload = { hook_event_name: "PreToolUse", session_id: "child-session", tool_name: "mcp__t3-code__t3_thread_send",
+        tool_input: { threadId: manager, environmentId, mode: "auto", message: "Checking in." } };
+      const result = run(JSON.stringify(payload), { env, args: ["--workers", workers, "--host", "claude"] });
+      return JSON.parse(result.stdout).hookSpecificOutput;
+    };
+    assert.match(sendCall("env-1").permissionDecisionReason, /Retry with mode: "queue"/);
+    assert.equal(sendCall("env-other").permissionDecision ?? "allow", "allow");
+  });
+
+  test("roster Manager send checks preserve lineage across Claude, Codex, and Antigravity", () => {
+    for (const [host, driver] of [["claude", "claudeAgent"], ["codex", "codex"], ["antigravity", "antigravity"]]) {
+      const manager = `roster-${host}-manager`;
+      const caller = `roster-${host}-child`;
+      const env = { ...t3Env(caller), AGENT_WORKBENCH_STATE_HOME: path.join(directory, "state") };
+      configureRosterMode([{ id: `lane-${host}`, name: host, state: "active", role: "lane", host: "logical-host",
+        env: "env-1", thread: manager, harness: host, previous_threads: [], paths: [], repos: [] }]);
+      mapT3Sessions(env.T3CODE_HOME, manager, { relationshipToParent: null }, [], driver);
+      mapT3Sessions(env.T3CODE_HOME, caller, { relationshipToParent: "subagent", parentThreadId: manager },
+        host === "codex" ? ["roster-worker-session"] : [], driver);
+      const sendInput = { threadId: manager, environmentId: "env-1", mode: "auto", message: "Checking in." };
+      const event = host === "antigravity" ? { toolCall: { name: "mcp_t3-code_t3_thread_send", args: sendInput } } : {
+        hook_event_name: "PreToolUse", session_id: host === "codex" ? "roster-worker-session" : "worker-session",
+        tool_name: "mcp__t3_code__t3_thread_send", tool_input: sendInput,
+      };
+      const result = run(JSON.stringify(event), { env, args: ["--workers", workers, "--host", host] });
+      const output = JSON.parse(result.stdout);
+      const reason = host === "antigravity" ? output.reason : output.hookSpecificOutput.permissionDecisionReason;
+      assert.match(reason, /Worker sends to a Manager must use mode: "queue"/, host);
+    }
+  });
+
+  test("roster Chief correlation accepts a previous owner only within 30 days", () => {
+    const chief = "chief-current";
+    const previous = "chief-old";
+    const env = { ...t3Env(chief), AGENT_WORKBENCH_STATE_HOME: path.join(directory, "state") };
+    const daysAgo = (days) => new Date(Date.now() - days * 24 * 60 * 60 * 1000).toISOString();
+    const makeRoster = (movedAt) => [{ id: "chief-of-staff", name: "Chief", state: "active", role: "chief_pm",
+      host: "logical-host", env: "env-1", thread: chief, harness: "claude",
+      previous_threads: [{ env: "env-old", thread: previous, moved_at: movedAt }], paths: [], repos: [] }];
+    configureChief({ environment: "env-1", thread: "legacy-chief" }, []);
+    const root = configureRosterMode(makeRoster(daysAgo(5)));
+    mapT3Sessions(env.T3CODE_HOME, chief, { relationshipToParent: null }, [], "claudeAgent");
+    const call = () => {
+      const payload = { hook_event_name: "PreToolUse", session_id: "chief-session", tool_name: "mcp__t3-code__t3_thread_send",
+        tool_input: { threadId: chief, environmentId: "env-1", mode: "auto",
+          message: `Done.\n\n-- WB_MSG kind=result id=chief01:1 re=${previous.slice(-8)}:42` } };
+      return run(JSON.stringify(payload), { env, args: ["--workers", workers, "--host", "claude"] });
+    };
+    const current = JSON.parse(call().stdout).hookSpecificOutput;
+    assert.notEqual(current.permissionDecision, "deny");
+    fs.writeFileSync(path.join(root, "roster.json"), JSON.stringify({
+      schema: "ostrom-roster/v1", generation: 2, as_of: "2026-12-08T00:00:00Z", generated_at: "2026-12-08T00:00:00Z", lanes: makeRoster(daysAgo(31)),
+    }));
+    assert.match(JSON.parse(call().stdout).hookSpecificOutput.permissionDecisionReason, /Chief PM requires/);
+  });
+
   function mapT3Sessions(home, thread, lineage, sessions, driver, ownerNodeId = null) {
     const file = path.join(home, "userdata/statev2.sqlite");
     fs.mkdirSync(path.dirname(file), { recursive: true });
