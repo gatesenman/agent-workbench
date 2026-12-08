@@ -591,7 +591,7 @@ describe("workbench setup", () => {
     const invalid = spawnSync(process.execPath, [f.script, "unknown"], { encoding: "utf8" });
     assert.equal(invalid.status, 2);
     assert.match(invalid.stderr, /^usage: awb [^\n]+\nawb: error: /);
-    assert.equal(f.run("status", [], false).stderr, `awb: not installed in ${f.home}; run awb setup (or npx @onsager/awb setup) with the selected home\n`);
+    assert.match(f.run("status", [], false).stderr, /orchestrate-harnesses is not installed/);
     assert.match(spawnSync(process.execPath, [f.script, "status", "--help"], { encoding: "utf8" }).stdout, /--json/);
     f.run("install");
     assert.equal(f.private().length, 0);
@@ -1321,6 +1321,7 @@ describe("workbench setup", () => {
 
   test("status reports the installed and available releases separately from state versions", () => {
     const f = new Fixture();
+    f.installOrchestration();
     f.run("install");
     const release = f.run("version").stdout.trim();
     const { release: installedRelease, ...legacyState } = f.stateJson();
@@ -1343,8 +1344,20 @@ describe("workbench setup", () => {
     assert.equal(status().installed_release, release);
   });
 
+  test("ordinary install stays independent of orchestration roster commands", () => {
+    const f = new Fixture();
+    assert.equal(fs.existsSync(path.join(f.home, ".agents/skills/orchestrate-harnesses")), false);
+    assert.equal(f.run("install").status, 0);
+    assert.equal(fs.existsSync(path.join(f.home, ".agents/skills/orchestrate-harnesses")), false);
+    for (const command of ["sync", "mode", "status"]) {
+      const result = f.run(command, command === "mode" ? ["legacy"] : [], false);
+      assert.match(result.stderr, /orchestrate-harnesses is not installed/);
+    }
+  });
+
   test("human status reads a cached release and keeps working without it", () => {
     const f = new Fixture();
+    f.installOrchestration();
     f.run("install");
     const release = f.run("version").stdout.trim();
     const [major, minor, patch] = release.split(/[+-]/, 1)[0].split(".").map(Number);
@@ -1369,7 +1382,7 @@ describe("workbench setup", () => {
     assert.deepEqual(Object.keys(JSON.parse(machine.stdout)).sort(), [
       "agents", "available_release", "available_template_hash", "available_version", "claude", "codex",
       "codex_hooks", "codex_trust", "hooks", "installed_release", "installed_template_hash", "installed_version",
-      "identity_mode", "identity_mode_state", "launcher", "native_settings", "personal", "personal_package",
+      "identity_mode", "identity_mode_state", "launcher", "native_settings", "personal", "personal_package", "roster_root",
       "policy_rules_commit", "policy_rules_drift", "private_bytes", "resolved_workers", "roster",
       "roster_enrolment_warning", "roster_last_attempt_at", "roster_last_failure", "roster_last_success_at",
       "roster_shadow", "roster_stale", "shared",
@@ -1392,6 +1405,7 @@ describe("workbench setup", () => {
 
   test("template update preserves private positions and bytes", () => {
     const f = new Fixture();
+    f.installOrchestration();
     f.run("install");
     fs.writeFileSync(f.shared, cat(Buffer.from([0x70, 0x80]), read(f.shared), "suffix"));
     f.write(path.join(f.skill, "assets/AGENTS.md"), "updated public\n");
@@ -1406,6 +1420,7 @@ describe("workbench setup", () => {
 
   test("CRLF-managed delimiters leave private line endings and bytes intact", () => {
     const f = new Fixture();
+    f.installOrchestration();
     f.run("install");
     const stateFile = path.join(f.state, "state.json");
     const state = f.stateJson();
@@ -1424,6 +1439,7 @@ describe("workbench setup", () => {
 
   test("Windows refreshes a managed Codex copy and refuses to reimport it after an edited copy is retained", { skip: !windows }, () => {
     const f = new Fixture();
+    f.installOrchestration();
     f.run("install");
     assert.equal(f.stateJson().codex_hash, hex(read(f.codex)));
     fs.unlinkSync(f.codex);

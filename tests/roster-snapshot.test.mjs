@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { compareRosterSnapshots, decodeRosterSnapshot, RosterSnapshotError } from "../skills/workbench-setup/scripts/roster-snapshot.mjs";
+import { compareRosterSnapshots, decodeRosterSnapshot, RosterSnapshotError } from "../skills/orchestrate-harnesses/scripts/roster-identity.mjs";
 
 const timestamp = "2026-12-08T09:00:00Z";
 function roster({ generation = 1, lanes = [] } = {}) {

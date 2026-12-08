@@ -5,13 +5,13 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import tty from "node:tty";
 import { isDeepStrictEqual } from "node:util";
 import { runOps, opsHelp } from "./ops.mjs";
 import { runOnceCommand, validOneShotJob, validOneShotThermalHosts } from "./run-once.mjs";
 import { showLanes } from "./lanes.mjs";
-import { Conflict, homeEnvironment, inspect, isRelativeTo, isSymlink, LIMIT, NATIVE_SKILLS, notInstalled, npmInvocation, operatorConfigPath, present, readOperatorConfig, runFixedCommand, shellSplit, whichAll } from "./cli.mjs";
+import { Conflict, homeEnvironment, inspect, isRelativeTo, isSymlink, LIMIT, NATIVE_SKILLS, notInstalled, npmInvocation, operatorConfigPath, present, readOperatorConfig, runFixedCommand, shellSplit, whichAll, workbenchStateDir } from "./cli.mjs";
 import { runPrune } from "./prune.mjs";
 import { escalateHelp, runEscalate } from "./escalate.mjs";
 import { runShare, shareHelp } from "./share.mjs";
@@ -20,7 +20,6 @@ import { CLAUDE_T3_SEND_MATCHER } from "./claude-hook-matchers.mjs";
 import { runDecide } from "./decide.mjs";
 import { runTriageReport, triageHelp } from "./prompt-triage.mjs";
 import { validateRules } from "./typed-rules.mjs";
-import { identityMode, readLocalRoster, rosterStateDirectory, rosterStatus, setIdentityMode, syncRoster as runRosterSync } from "./roster-sync.mjs";
 
 const [nodeMajor, nodeMinor] = process.versions.node.split(".").map(Number);
 if (nodeMajor < 22 || (nodeMajor === 22 && nodeMinor < 20)) {
@@ -148,12 +147,12 @@ function rulesFromPolicy(config) {
   return config.policy && has(config.policy, "rules") ? config.policy.rules : [];
 }
 
-function recentDenialSummary(now = Date.now()) {
+function recentDenialSummary(now = Date.now(), stateRoot = workbenchStateDir(os.homedir())) {
   const day = 24 * 60 * 60 * 1000;
   const cutoff = now - day;
   const today = new Date(now).toISOString().slice(0, 10);
   const yesterday = new Date(now - day).toISOString().slice(0, 10);
-  const directory = path.join(rosterStateDirectory(os.homedir()), "denials");
+  const directory = path.join(stateRoot, "denials");
   const groups = new Map();
   const lanes = new Map();
   let unlabeled = 0;
@@ -1221,8 +1220,9 @@ export class Setup {
     const extension = windows ? ".cmd" : "";
     this.launcher = at(".local/bin", "agent-workbench" + extension);
     this.awbLauncher = at(".local/bin", "awb" + extension);
-    this.root = rosterStateDirectory(this.home);
-    this.rosterRoot = rosterStateDirectory(this.home);
+    this.root = workbenchStateDir(this.home);
+    this.rosterRoot = undefined;
+    this.rosterModule = undefined;
     this.statePath = path.join(this.root, "state.json");
     this.script = at(".agents/skills/workbench-setup/scripts/workbench.mjs");
     this.template = path.join(path.dirname(this.script), "../assets/AGENTS.md");
@@ -2247,6 +2247,25 @@ export class Setup {
     }
   }
 
+  async loadRoster() {
+    if (this.rosterModule) return this.rosterModule;
+    const skillRoot = path.join(this.home, ".agents", "skills");
+    const orchestration = path.join(skillRoot, RULES_SKILL);
+    const identityPath = path.join(orchestration, "scripts", "roster-identity.mjs");
+    if (!present(identityPath)) throw new Conflict("orchestrate-harnesses is not installed; install it before using lane roster commands or status");
+    const identity = await import(pathToFileURL(identityPath).href);
+    const override = process.env.AGENT_WORKBENCH_STATE_HOME || process.env.XDG_STATE_HOME;
+    const env = override ? process.env : {};
+    try {
+      this.rosterRoot = identity.rosterStateDirectory(this.home, env, { requireAbsoluteOverride: true });
+    } catch (error) {
+      throw new Conflict(error.message);
+    }
+    const rosterPath = path.join(skillRoot, "workbench-setup", "scripts", "roster-sync.mjs");
+    this.rosterModule = { ...await import(pathToFileURL(rosterPath).href), identity };
+    return this.rosterModule;
+  }
+
   prepareRosterRoot() {
     const root = path.resolve(this.rosterRoot);
     const parsed = path.parse(root).root;
@@ -2271,11 +2290,13 @@ export class Setup {
   }
 
   syncRoster({ recordFailure = true } = {}) {
+    const roster = this.rosterModule;
+    if (!roster) throw new Conflict("orchestrate-harnesses is not installed; install it before syncing the lane roster");
     this.prepareRosterRoot();
     for (const name of ["roster.json", "roster-status.json", "identity-mode.json", "roster-codex-managers.json", "roster-antigravity-managers.json"]) {
       inspect(path.join(this.rosterRoot, name), this.rosterRoot);
     }
-    return runRosterSync(this.home, { recordFailure });
+    return roster.syncRoster(this.home, { recordFailure });
   }
 
   backup(name, target) {
@@ -2584,25 +2605,14 @@ export class Setup {
     }
     if (this.isRealHome && !onPath) this.printPathHint(name);
     refreshAntigravityWorkspaces(this, { skipWorkspace });
-    if (whichAll("ostrom").length || identityMode(this.home) !== "legacy" || readLocalRoster(this.home)) {
-      try {
-        this.prepareRosterRoot();
-        const result = this.withLock(() => this.syncRoster({ recordFailure: false }), path.join(this.rosterRoot, "lock.d"));
-        console.log(`roster sync accepted generation ${result.generation}`);
-      } catch (error) {
-        if (error.message !== "ostrom executable is missing from PATH" || identityMode(this.home) !== "legacy" || readLocalRoster(this.home)) {
-          console.warn(`warning: roster sync failed: ${error.message}`);
-        }
-      }
-    }
-    if (fromSetup) this.status({ internalSetup: true });
     if (preserveCodex || (fromSetup && needsTrust)) {
       console.log("Open /hooks in Codex to review awb's hook registrations.");
     }
     return command;
   }
 
-  status({ json = false, verbose = false, internalSetup = false } = {}) {
+  async status({ json = false, verbose = false, internalSetup = false } = {}) {
+    const roster = await this.loadRoster();
     const [state, , private_] = this.preflight({ status: true, config: false });
     if (!state) throw new Conflict(notInstalled(this.home));
     const template = read(this.template);
@@ -2642,7 +2652,7 @@ export class Setup {
     const { commit: rulesCommit, drift: rulesDrift } = this.policyRulesStatus(state, currentWorkers);
     const report = {
       installed_version: state.version, available_version: VERSION,
-      ...rosterStatus(this.home),
+      ...roster.rosterStatus(this.home),
       installed_release: state.release ?? null, available_release: RELEASE,
       installed_template_hash: state.template_hash,
       available_template_hash: digest(template),
@@ -2770,7 +2780,7 @@ export class Setup {
         if (!verbose && row.state === "ok") continue;
         console.log(`${row.state}  ${row.name}: ${row.detail}${row.action ? `; ${row.action}` : ""}`);
       }
-      const recent = recentDenialSummary();
+      const recent = recentDenialSummary(Date.now(), this.rosterRoot);
       if (recent.total || recent.incomplete) {
         console.log(`Recent policy denials (past 24h): ${recent.total}${recent.incomplete ? " (incomplete)" : ""}`);
       } else if (recent.exists) {
@@ -3242,6 +3252,7 @@ export async function main(argv = process.argv.slice(2)) {
     if (args.command === "version") { console.log(RELEASE); return 0; }
     if (args.command === "sync") {
       const setup = new Setup(args.home);
+      await setup.loadRoster();
       setup.prepareRosterRoot();
       const result = setup.withLock(() => setup.syncRoster(), path.join(setup.rosterRoot, "lock.d"));
       console.log(`roster ${result.unchanged ? "unchanged" : "accepted"} at generation ${result.generation}`);
@@ -3253,11 +3264,12 @@ export async function main(argv = process.argv.slice(2)) {
         throw new Conflict("usage: awb mode <legacy|shadow|roster>");
       }
       const setup = new Setup(args.home);
+      const roster = await setup.loadRoster();
       setup.prepareRosterRoot();
       setup.withLock(() => {
         inspect(path.join(setup.rosterRoot, "identity-mode.json"), setup.rosterRoot);
         inspect(path.join(setup.rosterRoot, "roster.json"), setup.rosterRoot);
-        setIdentityMode(setup.home, mode);
+        roster.setIdentityMode(setup.home, mode);
       }, path.join(setup.rosterRoot, "lock.d"));
       console.log(`lane identity mode: ${mode}`);
       return 0;
@@ -3300,7 +3312,7 @@ export async function main(argv = process.argv.slice(2)) {
       console.log(`Setup is already installed. Run ${command} update or npx @onsager/awb setup to refresh it.`);
     } else if (args.command === "workers") setup.workers(args.cwd);
     else if (args.command === "update") return setup.update(args.skillsCmd);
-    else if (args.command === "status") setup.status({ json: args.json, verbose: args.verbose });
+    else if (args.command === "status") await setup.status({ json: args.json, verbose: args.verbose });
     else if (args.command === "trust") setup.trust();
     else if (args.command === "install") {
       const rulesReference = args.workspace === undefined ? await setup.readRulesReference() : null;

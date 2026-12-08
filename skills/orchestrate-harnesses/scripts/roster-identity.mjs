@@ -2,10 +2,13 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-export function rosterStateDirectory(home = os.homedir(), env = process.env) {
-  const base = env.AGENT_WORKBENCH_STATE_HOME || env.XDG_STATE_HOME || path.join(home, ".local", "state");
-  const resolved = path.resolve(base);
-  return path.basename(resolved) === "agent-workbench" ? resolved : path.join(resolved, "agent-workbench");
+export function rosterStateDirectory(home = os.homedir(), env = process.env, { requireAbsoluteOverride = false } = {}) {
+  const override = env.AGENT_WORKBENCH_STATE_HOME || env.XDG_STATE_HOME;
+  const base = override || path.join(home, ".local", "state");
+  if (requireAbsoluteOverride && override && !path.isAbsolute(base)) {
+    throw new Error("lane identity commands require the winning state-home override to be absolute");
+  }
+  return path.join(base, "agent-workbench");
 }
 
 export function readIdentityMode(file) {

@@ -308,8 +308,8 @@ process.stdout.write(process.env.AWB_TEST_PR_STATUS);
       ["home", { AGENT_WORKBENCH_STATE_HOME: "", XDG_STATE_HOME: "", HOME: path.join(directory, "home-fallback") }],
     ]) {
       const selected = env.AGENT_WORKBENCH_STATE_HOME || env.XDG_STATE_HOME;
-      const resolved = selected ? path.resolve(selected) : path.join(env.HOME, ".local/state");
-      const selectedDir = path.basename(resolved) === "agent-workbench" ? resolved : path.join(resolved, "agent-workbench");
+      const resolved = selected || path.join(env.HOME, ".local/state");
+      const selectedDir = path.join(resolved, "agent-workbench");
       fs.mkdirSync(selectedDir, { recursive: true });
       fs.writeFileSync(path.join(selectedDir, "identity-mode.json"), JSON.stringify({ mode: "roster" }));
       if (name === "agent") {
