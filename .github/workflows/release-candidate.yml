@@ -6,8 +6,43 @@ on:
 permissions:
   contents: read
 
+env:
+  CANDIDATE_SHA: 646e25fe24509e5f2f09cd86f503e7d945357ccc
+  PREVIOUS_SHA: 723f20d967e234f43f2c446f00d2974cf18dbb0d # v0.2.73
+
 jobs:
+  pack:
+    runs-on: ubuntu-latest
+    outputs:
+      artifact-id: ${{ steps.upload.outputs.artifact-id }}
+      sha256: ${{ steps.pack.outputs.sha256 }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.20'
+      - name: Checkout exact #356 pack input
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ env.CANDIDATE_SHA }}
+          path: candidate
+          persist-credentials: false
+      - name: Pack candidate and record tarball SHA-256
+        id: pack
+        run: node .github/validate-release-candidate.mjs pack
+      - name: Upload the tarball for all three platforms and Duhem
+        id: upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: awb-0.3.0-${{ env.CANDIDATE_SHA }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: release-package/
+          if-no-files-found: error
+          compression-level: 0
+
   packed-release-candidate:
+    needs: pack
     strategy:
       fail-fast: false
       matrix:
@@ -15,17 +50,30 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@v4
         with:
           node-version: '22.20'
-      - name: Checkout exact release candidate as pack input
+      - name: Checkout exact candidate skills
         uses: actions/checkout@v4
         with:
-          repository: onsager-ai/agent-workbench
-          ref: 646e25fe24509e5f2f09cd86f503e7d945357ccc
+          ref: ${{ env.CANDIDATE_SHA }}
           path: candidate
           persist-credentials: false
-      - name: Verify packed release candidate on this OS
+      - name: Checkout exact v0.2.73 skills for the upgrade baseline
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ env.PREVIOUS_SHA }}
+          path: previous
+          persist-credentials: false
+      - name: Download the shared AWB tarball and metadata
+        uses: actions/download-artifact@v4
+        with:
+          artifact-ids: ${{ needs.pack.outputs.artifact-id }}
+          path: release-package/
+      - name: Verify the tarball digest and run the six gates
         env:
-          CANDIDATE_DIR: ${{ github.workspace }}/candidate
-        run: node .github/validate-release-candidate.mjs
+          AWB_ARTIFACT_ID: ${{ needs.pack.outputs.artifact-id }}
+          AWB_TARBALL_SHA256: ${{ needs.pack.outputs.sha256 }}
+        run: node .github/validate-release-candidate.mjs verify

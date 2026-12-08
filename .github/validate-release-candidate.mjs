@@ -5,151 +5,232 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { npmInvocation } from "../skills/workbench-setup/scripts/cli.mjs";
+import { launcherName, runLauncher } from "../tests/fixtures/executables.mjs";
 
-const candidateSha = "646e25fe24509e5f2f09cd86f503e7d945357ccc";
-const candidate = path.resolve(process.env.CANDIDATE_DIR ?? "candidate");
-const root = fs.realpathSync(candidate);
-const temp = fs.mkdtempSync(path.join(os.tmpdir(), "awb-release-candidate-"));
-const tarball = path.join(temp, "awb-0.3.0.tgz");
-const passed = [];
+const candidate = path.resolve("candidate");
+const previous = path.resolve("previous");
+const candidateVersion = "0.3.0";
+const previousVersion = "0.2.73";
+const packageDir = path.resolve("release-package");
+const tarball = path.join(packageDir, "awb-0.3.0.tgz");
+const metadata = path.join(packageDir, "metadata.json");
+const pinnedSkills = new URL("./install-pinned-release-skills.mjs", import.meta.url);
+const skillsCommand = "node ./install-pinned-release-skills.mjs";
+const personal = Buffer.from("PERSONAL RELEASE CHECK\nkeep these bytes exactly: \u03bb\r\n");
+const gates = [
+  "Isolated npx setup from the packed candidate",
+  "Separate global npm tarball install and awb --version",
+  "Fresh Claude and Codex instructions and hook registration",
+  "Installed Claude and Codex hook behavior",
+  "Registry 0.2.73 setup and candidate upgrade preserve personal bytes",
+  "Installed CLI uninstall removes managed setup and preserves personal bytes",
+];
+const readJson = (file) => JSON.parse(fs.readFileSync(file, "utf8"));
+const readDigest = () => createHash("sha256").update(fs.readFileSync(tarball)).digest("hex");
 
-function run(command, args, options = {}) {
-  const result = spawnSync(command, args, { encoding: "utf8", ...options });
+function run(command, args, options = {}, spawn = spawnSync) {
+  const invocation = JSON.stringify([command, ...args]);
+  console.log(invocation);
+  const result = spawn(command, args, { encoding: "utf8", ...options });
   if (result.error) throw result.error;
-  assert.equal(result.status, 0, [command, ...args, result.stdout, result.stderr].join("\n"));
+  assert.equal(result.status, 0, [invocation, result.stdout, result.stderr].join("\n"));
   return result.stdout.trim();
 }
-function npm(command, args, options = {}) {
-  return run(...npmInvocation(command, args), options);
+
+function npm(command, args, options) {
+  const [executable, parameters] = npmInvocation(command, args);
+  return run(executable, parameters, options);
 }
-function home(name) {
-  const selected = path.join(temp, name);
-  fs.mkdirSync(selected, { recursive: true });
-  return selected;
+
+function verifyCheckout(checkout, sha, version) {
+  assert.match(sha, /^[a-f0-9]{40}$/);
+  assert.equal(run("git", ["rev-parse", "HEAD"], { cwd: checkout }), sha);
+  assert.equal(readJson(path.join(checkout, "package.json")).version, version);
+  console.log(`Pinned input ${version} ${sha}`);
 }
-function homeEnv(selected, extra = {}) {
-  return { ...process.env, HOME: selected, USERPROFILE: selected,
-    npm_config_cache: path.join(temp, "npm-cache-" + path.basename(selected)), ...extra };
-}
-function setup(tgz, selected, env) {
-  return npm("npx", ["--yes", "--package", tgz, "awb", "setup", "--home", selected], { env, cwd: temp });
-}
-function verifyManagedSetup(selected, env) {
-  const status = JSON.parse(run(process.execPath,
-    [path.join(root, "bin/awb.mjs"), "status", "--home", selected, "--json"], { env }));
+
+function verifyManaged(home, launcher, checkout, version) {
+  const status = JSON.parse(launcher("status", "--json"));
+  assert.equal(status.installed_release, version);
+  assert.equal(status.available_release, version);
   assert.equal(status.hooks[".*"], "applied");
   assert.equal(status.codex_hooks["^exec_command$"], "applied");
-  const shared = fs.readFileSync(path.join(selected, ".agents/AGENTS.md"), "utf8");
-  assert.match(shared, /Follow the user's current goal/);
-  const codex = fs.readFileSync(path.join(selected, ".codex/AGENTS.md"), "utf8");
-  assert.match(codex, /Follow the user's current goal/);
-  const claude = fs.readFileSync(path.join(selected, ".claude/CLAUDE.md"), "utf8");
-  assert.match(claude, /\.agents\/AGENTS\.md/);
+  const state = readJson(path.join(home, ".local/state/agent-workbench/state.json"));
+  assert.equal(state.release, version);
+  const installer = "skills/workbench-setup/scripts/workbench.mjs";
+  assert.deepEqual(fs.readFileSync(path.join(home, ".agents", installer)),
+    fs.readFileSync(path.join(checkout, installer)), "installed setup script must match the pinned checkout");
+  const shared = fs.readFileSync(path.join(home, ".agents/AGENTS.md"), "utf8");
+  assert.match(shared, /<!-- BEGIN agent-workbench -->/);
+  assert.equal(fs.readFileSync(path.join(home, ".codex/AGENTS.md"), "utf8"), shared);
+  assert.match(fs.readFileSync(path.join(home, ".claude/CLAUDE.md"), "utf8"), /@~\/\.agents\/AGENTS\.md/);
+  console.log(`Verified installed setup release ${status.installed_release} and ${status.private_bytes} personal bytes`);
   return status;
 }
-function assertNoManagedHook(file, matcher) {
-  if (!fs.existsSync(file)) return;
-  const config = JSON.parse(fs.readFileSync(file, "utf8"));
-  assert.equal((config.hooks?.PreToolUse ?? []).some((entry) => entry.matcher === matcher), false,
-    `managed hook ${matcher} remains in ${file}`);
-  assert.doesNotMatch(JSON.stringify(config.hooks ?? {}), /workbench\.mjs|agent-workbench/,
-    `managed hook command remains in ${file}`);
-}
-function step(name, fn) {
-  fn();
-  passed.push(name);
-  console.log(`PASS ${name}`);
-}
 
-try {
-  assert.equal(run("git", ["rev-parse", "HEAD"], { cwd: root }), candidateSha,
-    "candidate checkout must be the assigned #356 SHA");
-  const packageInfo = JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8"));
-  assert.equal(packageInfo.version, "0.3.0");
-  const [packed] = JSON.parse(npm("npm", ["pack", "--json", "--pack-destination", temp], { cwd: root }));
-  fs.renameSync(path.join(temp, packed.filename), tarball);
-  const bytes = fs.readFileSync(tarball);
-  const digest = createHash("sha256").update(bytes).digest("hex");
-  console.log(`PACK_INPUT candidate=${candidateSha} version=${packageInfo.version} sha256=${digest}`);
-  console.log(`HARNESS_SOURCE ${path.resolve(".github/validate-release-candidate.mjs")}`);
-
-  const setupHome = home("npx-setup-home");
-  const setupEnv = homeEnv(setupHome);
-  step("1 npx packed candidate setup", () => setup(tarball, setupHome, setupEnv));
-
-  const globalPrefix = path.join(temp, "global");
-  const globalEnv = homeEnv(home("global-install-home"), { npm_config_prefix: globalPrefix });
-  step("2 global npm install and awb --version", () => {
-    npm("npm", ["i", "-g", tarball], { env: globalEnv });
-    const binDir = process.platform === "win32" ? globalPrefix : path.join(globalPrefix, "bin");
-    const key = Object.keys(globalEnv).find((item) => item.toLowerCase() === "path") ?? "PATH";
-    globalEnv[key] = [binDir, globalEnv[key]].filter(Boolean).join(path.delimiter);
-    assert.equal(run("awb --version", [], { env: globalEnv, shell: true }), "0.3.0");
-  });
-
-  step("3 managed instructions and Claude/Codex hook registration", () => verifyManagedSetup(setupHome, setupEnv));
-
-  step("4 installed Claude and Codex hook smoke checks", () => {
-    const env = homeEnv(home("hook-smoke-home"));
-    run(process.execPath, [path.resolve(".github/validate.mjs"), "packed-smoke", tarball], { env, cwd: root });
-  });
-
-  const upgradeHome = home("upgrade-home");
-  const upgradePrefix = path.join(temp, "upgrade-global");
-  const upgradeEnv = homeEnv(upgradeHome, { npm_config_prefix: upgradePrefix });
-  const upgradeBin = process.platform === "win32" ? upgradePrefix : path.join(upgradePrefix, "bin");
-  const upgradePathKey = Object.keys(upgradeEnv).find((item) => item.toLowerCase() === "path") ?? "PATH";
-  upgradeEnv[upgradePathKey] = [upgradeBin, upgradeEnv[upgradePathKey]].filter(Boolean).join(path.delimiter);
-  step("5 npm v0.2.73 setup, candidate upgrade, personal text preserved", () => {
-    npm("npm", ["i", "-g", "@onsager/awb@0.2.73"], { env: upgradeEnv, cwd: temp });
-    assert.equal(run("awb --version", [], { env: upgradeEnv, shell: true }), "0.2.73");
-    run("awb", ["setup", "--home", upgradeHome], { env: upgradeEnv, shell: true });
-    const shared = path.join(upgradeHome, ".agents/AGENTS.md");
-    const personal = "PERSONAL RELEASE CHECK\nkeep these bytes exactly: \u03bb\r\n";
-    fs.appendFileSync(shared, personal);
-    npm("npm", ["i", "-g", tarball], { env: upgradeEnv, cwd: temp });
-    assert.equal(run("awb --version", [], { env: upgradeEnv, shell: true }), "0.3.0");
-    run("awb", ["setup", "--home", upgradeHome], { env: upgradeEnv, shell: true });
-    verifyManagedSetup(upgradeHome, upgradeEnv);
-    assert.ok(fs.readFileSync(shared).includes(Buffer.from(personal)));
-  });
-
-  step("6 uninstall removes managed content and preserves personal text", () => {
-    const shared = path.join(upgradeHome, ".agents/AGENTS.md");
-    const personal = Buffer.from("PERSONAL RELEASE CHECK\nkeep these bytes exactly: \u03bb\r\n");
-    run(process.execPath, [path.join(root, "bin/awb.mjs"), "uninstall", "--home", upgradeHome], { env: upgradeEnv });
-    const after = fs.readFileSync(shared);
-    assert.ok(after.includes(personal));
-    assert.doesNotMatch(after.toString("utf8"), /Follow the user's current goal/);
-    const claudeInstructions = path.join(upgradeHome, ".claude/CLAUDE.md");
-    if (fs.existsSync(claudeInstructions)) {
-      assert.doesNotMatch(fs.readFileSync(claudeInstructions, "utf8"), /\.agents\/AGENTS\.md/);
-    }
-    assertNoManagedHook(path.join(upgradeHome, ".codex/hooks.json"), "^exec_command$");
-    assertNoManagedHook(path.join(upgradeHome, ".claude/settings.json"), ".*");
-  });
-
-  assert.equal(createHash("sha256").update(fs.readFileSync(tarball)).digest("hex"), digest,
-    "packed candidate changed during validation");
-  console.log(`PASS pack SHA256 remains ${digest}`);
-  if (process.env.GITHUB_STEP_SUMMARY) {
-    const labels = [
-      "npx packed setup", "global install + awb --version", "managed instructions + hook registration",
-      "installed Claude/Codex hook smoke", "0.2.73 upgrade preserves personal bytes", "uninstall removes managed content",
-    ];
-    const osName = process.env.RUNNER_OS ?? process.platform;
-    const summary = [
-      `## AWB 0.3.0 candidate proof — ${osName}`,
-      "",
-      `Pack input SHA: \`${candidateSha}\`; tarball SHA-256: \`${digest}\`.",
-      "",
-      "| Gate | Result |",
-      "| --- | --- |",
-      ...labels.map((label, index) => `| ${label} | ${passed[index] ? "PASS" : "FAIL"} |`),
-      "",
-    ].join("\n");
-    fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, summary);
+function verifyUninstalled(home) {
+  for (const file of [".agents/AGENTS.md", ".codex/AGENTS.md"]) {
+    assert.deepEqual(fs.readFileSync(path.join(home, file)), personal);
   }
-} finally {
-  fs.rmSync(temp, { recursive: true, force: true });
+  for (const file of [
+    ".claude/CLAUDE.md", ".local/state/agent-workbench/state.json", ".local/state/agent-workbench/workers.json",
+  ]) {
+    assert.equal(fs.existsSync(path.join(home, file)), false, `managed file remains: ${file}`);
+  }
+  for (const file of [".claude/settings.json", ".codex/hooks.json"]) {
+    const target = path.join(home, file);
+    if (!fs.existsSync(target)) continue;
+    for (const entries of Object.values(readJson(target).hooks ?? {})) {
+      assert.deepEqual(entries, [], `managed hooks remain in ${file}`);
+    }
+  }
+}
+
+function fixture(temp, name) {
+  const home = path.join(temp, name, "home");
+  const cwd = path.join(temp, name, "project");
+  fs.mkdirSync(path.join(home, ".claude"), { recursive: true });
+  fs.mkdirSync(path.join(home, ".codex"));
+  fs.mkdirSync(cwd, { recursive: true });
+  fs.writeFileSync(path.join(cwd, "package.json"), JSON.stringify({ private: true }));
+  fs.copyFileSync(pinnedSkills, path.join(cwd, "install-pinned-release-skills.mjs"));
+  const env = {
+    ...process.env,
+    HOME: home,
+    USERPROFILE: home,
+    CODEX_HOME: path.join(home, ".codex"),
+    CLAUDE_CONFIG_DIR: path.join(home, ".claude"),
+    XDG_CONFIG_HOME: path.join(home, ".config"),
+    XDG_STATE_HOME: path.join(home, ".local/state"),
+    XDG_DATA_HOME: path.join(home, ".local/share"),
+    XDG_CACHE_HOME: path.join(home, ".cache"),
+    APPDATA: path.join(home, "AppData/Roaming"),
+    LOCALAPPDATA: path.join(home, "AppData/Local"),
+    npm_config_cache: path.join(home, ".npm"),
+    npm_config_userconfig: path.join(home, ".npmrc"),
+  };
+  for (const key of ["AGENT_WORKBENCH_STATE_HOME", "T3CODE_HOME", "T3CODE_THREAD_ID"]) delete env[key];
+  return { home, cwd, env };
+}
+
+function globalLauncher({ cwd, env }, prefix) {
+  env.npm_config_prefix = prefix;
+  const bin = process.platform === "win32" ? prefix : path.join(prefix, "bin");
+  const pathKey = Object.keys(env).find((key) => key.toLowerCase() === "path");
+  env[pathKey] = bin + path.delimiter + env[pathKey];
+  return (...args) => run(path.join(bin, launcherName("awb")), args, { cwd, env }, runLauncher);
+}
+
+function prove(sha, previousSha) {
+  const results = gates.map(() => "Pending");
+  let digest;
+  let temp;
+  function gate(number, proof) {
+    console.log(`::group::${number}. ${gates[number - 1]}`);
+    try {
+      proof();
+      results[number - 1] = "PASS";
+      console.log("PASS");
+    } catch (error) {
+      results[number - 1] = "FAIL";
+      throw error;
+    } finally {
+      console.log("::endgroup::");
+    }
+  }
+
+  try {
+    const expectedDigest = process.env.AWB_TARBALL_SHA256;
+    const artifactId = process.env.AWB_ARTIFACT_ID;
+    assert.match(expectedDigest, /^[a-f0-9]{64}$/);
+    assert.match(artifactId, /^\d+$/);
+    digest = readDigest();
+    assert.equal(digest, expectedDigest, "downloaded tarball differs from the Ubuntu pack output");
+    assert.deepEqual(readJson(metadata), { candidate: sha, version: candidateVersion, sha256: digest });
+    console.log(`Verified run ${process.env.GITHUB_RUN_ID}, artifact ${artifactId}, tarball SHA-256 ${digest}`);
+    verifyCheckout(candidate, sha, candidateVersion);
+    verifyCheckout(previous, previousSha, previousVersion);
+    temp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "awb-release-candidate-")));
+
+    const fresh = fixture(temp, "npx-setup");
+    const npxAwb = (...args) => npm("npx", ["--no-install", "--", "awb", ...args], fresh);
+    gate(1, () => {
+      npm("npm", ["install", "--no-audit", "--no-fund", tarball], fresh);
+      assert.equal(npxAwb("--version"), candidateVersion);
+      fresh.env.AWB_SKILLS_CHECKOUT = candidate;
+      console.log(npxAwb("setup", "--home", fresh.home, "--skills-cmd", skillsCommand));
+    });
+
+    gate(2, () => {
+      const global = fixture(temp, "global-install");
+      const awb = globalLauncher(global, path.join(temp, "global-prefix"));
+      npm("npm", ["install", "--global", "--no-audit", "--no-fund", tarball], global);
+      assert.equal(awb("--version"), candidateVersion);
+    });
+
+    gate(3, () => verifyManaged(fresh.home, npxAwb, candidate, candidateVersion));
+
+    gate(4, () => {
+      const { env } = fixture(temp, "packed-smoke");
+      env.GITHUB_WORKSPACE = candidate;
+      console.log(run(process.execPath, [".github/validate.mjs", "packed-smoke", tarball],
+        { cwd: candidate, env }));
+    });
+
+    const upgrade = fixture(temp, "upgrade");
+    const awb = globalLauncher(upgrade, path.join(temp, "upgrade-prefix"));
+    const shared = path.join(upgrade.home, ".agents/AGENTS.md");
+    gate(5, () => {
+      npm("npm", ["install", "--global", "--no-audit", "--no-fund", "--registry", "https://registry.npmjs.org",
+        "@onsager/awb@0.2.73"], upgrade);
+      assert.equal(awb("--version"), previousVersion);
+      upgrade.env.AWB_SKILLS_CHECKOUT = previous;
+      console.log(awb("setup", "--home", upgrade.home, "--skills-cmd", skillsCommand));
+      assert.equal(verifyManaged(upgrade.home, awb, previous, previousVersion).private_bytes, 0);
+      fs.appendFileSync(shared, personal);
+
+      npm("npm", ["install", "--global", "--no-audit", "--no-fund", tarball], upgrade);
+      assert.equal(awb("--version"), candidateVersion);
+      upgrade.env.AWB_SKILLS_CHECKOUT = candidate;
+      console.log(awb("setup", "--home", upgrade.home, "--skills-cmd", skillsCommand));
+      assert.equal(verifyManaged(upgrade.home, awb, candidate, candidateVersion).private_bytes, personal.length);
+      assert.deepEqual(fs.readFileSync(shared).subarray(-personal.length), personal);
+    });
+
+    gate(6, () => {
+      console.log(awb("uninstall", "--home", upgrade.home));
+      verifyUninstalled(upgrade.home);
+    });
+    assert.equal(readDigest(), expectedDigest, "packed candidate changed during validation");
+  } finally {
+    if (temp) fs.rmSync(temp, { recursive: true, force: true });
+    if (process.env.GITHUB_STEP_SUMMARY) {
+      fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, [
+        `## AWB ${candidateVersion} candidate proof (${process.env.RUNNER_OS})`,
+        "",
+        `Run ${process.env.GITHUB_RUN_ID}, artifact ${process.env.AWB_ARTIFACT_ID}`,
+        `Candidate commit ${sha}, baseline commit ${previousSha}`,
+        `Downloaded tarball SHA-256 ${digest ?? "unavailable"}`,
+        "",
+        "| Gate | Result |",
+        "| --- | --- |",
+        ...gates.map((label, index) => `| ${label} | ${results[index]} |`),
+        "",
+      ].join("\n"));
+    }
+  }
+}
+
+const { CANDIDATE_SHA: sha, PREVIOUS_SHA: previousSha } = process.env;
+if (process.argv[2] === "pack") {
+  verifyCheckout(candidate, sha, candidateVersion);
+  run(process.execPath, [".github/validate.mjs", "pack", tarball], { cwd: candidate });
+  const sha256 = readDigest();
+  const evidence = { candidate: sha, version: candidateVersion, sha256 };
+  fs.writeFileSync(metadata, JSON.stringify(evidence, null, 2) + "\n");
+  fs.appendFileSync(process.env.GITHUB_OUTPUT, `sha256=${sha256}\n`);
+  console.log(JSON.stringify(evidence));
+} else {
+  assert.equal(process.argv[2], "verify");
+  prove(sha, previousSha);
 }
